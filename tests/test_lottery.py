@@ -28,11 +28,11 @@ class LotteryParsingTests(unittest.TestCase):
     def test_current_exchange_api_family(self):
         self.assertEqual(
             VOUCHER_DETAIL_PATH,
-            "/api/integral/member/day/activity/ns/getVoucherLotteryDetail",
+            "/api/integral/twentieth/anniversary/ns/getVoucherLotteryDetail",
         )
         self.assertEqual(
             EXCHANGE_CHANCE_PATH,
-            "/api/integral/member/day/activity/exchangeLotteryChance",
+            "/api/integral/twentieth/anniversary/exchangeLotteryChance",
         )
 
     def test_parse_server_rendered_activity_config(self):

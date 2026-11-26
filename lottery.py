@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PC brand-campaign lottery automation."""
+"""PC anniversary lottery automation."""
 
 from __future__ import annotations
 
@@ -36,20 +36,21 @@ PASSWORD_LOGIN_PATH = "/api/cas/login/with-password"
 CHECK_LOGIN_URL = f"{PASSPORT_ORIGIN}/api/cas/sso/check-login" if PASSPORT_ORIGIN else ""
 SECRET_UPDATE_URL = f"{WWW_ORIGIN}/api/portal/v1/secret/update" if WWW_ORIGIN else ""
 LOGIN_BY_CODE_URL = f"{WWW_ORIGIN}/login/login-by-code" if WWW_ORIGIN else ""
-CAMPAIGN_URL = f"{WWW_ORIGIN}/portal/brand-campaign" if WWW_ORIGIN else ""
+CAMPAIGN_URL = f"{WWW_ORIGIN}/20th?tab=seckill" if WWW_ORIGIN else ""
 PORTAL_APP_ID = f"{BRAND_UPPER}_PORTAL_PC" if BRAND_UPPER else ""
 PROD_CAS_COOKIE = f"PROD-{BRAND_UPPER}-CAS-SID" if BRAND_UPPER else ""
 GROUP_SESSION_COOKIE = f"{BRAND_UPPER}GROUP_SESSIONID" if BRAND_UPPER else ""
 CUSTOMER_CODE_COOKIE = f"{BRAND_UPPER}_CUSTOMER_CODE" if BRAND_UPPER else ""
 USER_INFO_PATH = "/api/integral/user/getUserInfo"
-VOUCHER_DETAIL_PATH = "/api/integral/member/day/activity/ns/getVoucherLotteryDetail"
-EXCHANGE_CHANCE_PATH = "/api/integral/member/day/activity/exchangeLotteryChance"
+CAMPAIGN_CONFIG_PATH = "/api/integral/twentieth/anniversary/ns/selectActivityConfig"
+VOUCHER_DETAIL_PATH = "/api/integral/twentieth/anniversary/ns/getVoucherLotteryDetail"
+EXCHANGE_CHANCE_PATH = "/api/integral/twentieth/anniversary/exchangeLotteryChance"
 LUCKY_COUNT_PATH = "/api/cgi/operationService/front/lottery/getLuckyKeyCount"
 TURN_PATH = "/api/cgi/operationService/front/lottery/turn"
 BLIND_BOX_PATH = "/api/integral/member/day/activity/selectBlindBoxGiftPopup"
 
-DEFAULT_ACTIVITY_ACCESS_ID = "bf69c3403f094a52a787bfae528da7ea"
-DEFAULT_ACTIVITY_CODE = "LAJJT"
+DEFAULT_ACTIVITY_ACCESS_ID = ""
+DEFAULT_ACTIVITY_CODE = "LAJH1"
 DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -1211,16 +1212,18 @@ class CampaignClient:
         raise LotteryError("活动接口鉴权失败：未能刷新活动访问令牌")
 
     def refresh_activity_config(self) -> None:
-        script_texts = self.page.locator("script:not([src])").all_text_contents()
-        config = parse_activity_config(script_texts)
-        if config["activity_access_id"] and not self.activity_access_id_overridden:
-            self.activity_access_id = config["activity_access_id"]
-        if config["activity_code"] and not self.activity_code_overridden:
-            self.activity_code = config["activity_code"]
-        self.activity_name = config["activity_name"]
-        source = "页面配置" if config["activity_access_id"] and config["activity_code"] else "默认配置"
-        label = f"（{self.activity_name}）" if self.activity_name else ""
-        log(f"活动配置{label}: {self.activity_code} / {self.activity_access_id}，来源={source}")
+        payload = self._request_page("POST", CAMPAIGN_CONFIG_PATH, {})
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not api_succeeded(payload) or not isinstance(data, dict):
+            raise LotteryError(f"周年活动配置查询失败: {response_message(payload)}")
+        code = str(data.get("lotteryActivityId") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", code):
+            raise LotteryError("周年活动配置未返回有效 lotteryActivityId，停止兑换和抽奖")
+        if not self.activity_code_overridden:
+            self.activity_code = code
+        self.activity_access_id = ""
+        self.activity_name = "20周年好运转盘"
+        log(f"周年活动配置: {self.activity_code}，来源=活动配置接口")
 
     def open_and_verify(self) -> dict[str, Any]:
         goto_with_retry(self.page, CAMPAIGN_URL, "打开品牌活动页")
@@ -1287,7 +1290,7 @@ class CampaignClient:
 
     def exchange_detail(self) -> dict[str, int]:
         payload = self.request(
-            "POST", VOUCHER_DETAIL_PATH, {"activityAccessId": self.activity_access_id}
+            "POST", VOUCHER_DETAIL_PATH, {}
         )
         if not api_succeeded(payload):
             raise LotteryError(f"获取兑换状态失败: {response_message(payload)}")
@@ -1305,7 +1308,7 @@ class CampaignClient:
             f"第 {attempt} 次兑换前缓冲",
         )
         payload = self.request(
-            "POST", EXCHANGE_CHANCE_PATH, {"activityAccessId": self.activity_access_id}
+            "POST", EXCHANGE_CHANCE_PATH, {}
         )
         if not api_succeeded(payload):
             message = response_message(payload)
@@ -1461,20 +1464,6 @@ def execute_account(account: str, password: str, account_index: int) -> dict[str
                     return
 
             page.on("request", capture_runtime_secret)
-            blind_box_holder: dict[str, Any] = {"payload": None}
-
-            def capture_blind_box(response) -> None:
-                if not response.url.split("?", 1)[0].endswith(BLIND_BOX_PATH):
-                    return
-                try:
-                    payload = response.json()
-                except Exception:
-                    return
-                if isinstance(payload, dict):
-                    blind_box_holder["payload"] = payload
-
-            if not is_3d_mode():
-                page.on("response", capture_blind_box)
             client = CampaignClient(
                 page,
                 sso,
@@ -1491,35 +1480,7 @@ def execute_account(account: str, password: str, account_index: int) -> dict[str
             result["activity_access_id"] = client.activity_access_id
             result["initial_points"] = safe_int(user_body.get("canUseVoucher"), 0)
 
-            try:
-                blind_payload = blind_box_holder.get("payload")
-                if not isinstance(blind_payload, dict):
-                    blind_payload = client.request(
-                        "POST",
-                        BLIND_BOX_PATH,
-                        {"activityAccessId": client.activity_access_id},
-                    )
-                if not api_succeeded(blind_payload):
-                    raise LotteryError(
-                        f"盲盒礼包查询失败: {response_message(blind_payload)}"
-                    )
-                blind_data = blind_payload.get("data")
-                blind_data = blind_data if isinstance(blind_data, dict) else {}
-                coupons = parse_blind_box_coupons(blind_payload)
-                result["blind_box_coupons"] = [asdict(item) for item in coupons]
-                result["blind_box_can_popup"] = bool(blind_data.get("canPopup"))
-                result["blind_box_detail"] = (
-                    f"获取 {len(coupons)} 张优惠券"
-                    if coupons
-                    else "未返回优惠券列表（可能已领取）"
-                )
-                if coupons:
-                    log(f"盲盒礼包: {'、'.join(item.name for item in coupons)}")
-                else:
-                    log(result["blind_box_detail"])
-            except Exception as exc:
-                result["blind_box_detail"] = re.sub(r"[\r\n]+", " ", str(exc))[:500]
-                log(f"盲盒礼包记录失败，继续抽奖: {result['blind_box_detail']}")
+            result["blind_box_detail"] = "周年活动不查询旧活动盲盒"
             initial_count = client.lucky_count()
             result["initial_chances"] = initial_count
             detail = client.exchange_detail()
