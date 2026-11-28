@@ -14,14 +14,15 @@ PROGRESS_PREFIXES = (
 
 def failure_reason(message):
     text = str(message).lower()
+    if re.search(r"(?:账号|用户名).{0,8}(?:或密码)?(?:不正确|错误|不存在)|密码(?:不正确|错误)", text):
+        return "登录页明确拒绝了账号或密码"
     for words, reason in (
         (("滑块", "captcha"), "滑块验证未通过"),
-        (("密码", "password", "凭据"), "登录凭据未通过验证"),
         (("活动码",), "活动码与批次不一致"),
         (("超时", "timeout", "timed out"), "页面或接口等待超时"),
         (("金豆不足",), "金豆不足，无法继续兑换"),
-        (("token", "鉴权", "会话", "登录"), "登录或会话验证失败"),
         (("网络", "connection", "net::"), "网络连接失败"),
+        (("token", "鉴权", "会话", "登录"), "登录或会话验证未完成"),
     ):
         if any(word in text for word in words):
             return reason

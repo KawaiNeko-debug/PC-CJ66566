@@ -74,7 +74,19 @@ PASSWORD_SELECTORS = (
 )
 AGREEMENT_SELECTORS = ('label .el-checkbox__inner', 'input[type="checkbox"]')
 SUBMIT_SELECTORS = ('#submitLogin', 'button[type="submit"]', 'button.el-button--primary')
-PASSWORD_ERROR_RE = re.compile(r"账号或密码不正确|用户名或密码错误|密码错误|登录失败")
+PASSWORD_ERROR_RE = re.compile(
+    r"(?:账号|用户名)(?:或密码|密码)?\s*(?:不正确|错误|不存在)|密码\s*(?:不正确|错误)"
+)
+LOGIN_ERROR_SELECTORS = (
+    "[role='alert']",
+    ".el-message__content",
+    ".el-form-item__error",
+    ".ant-message-notice-content",
+    ".ant-form-item-explain-error",
+    ".login-error",
+    ".error-message",
+    "#errorMsg",
+)
 PENDING_HINT_RE = re.compile(r"活动还未开始|活动未开始|不在活动时间")
 INSUFFICIENT_POINTS_RE = re.compile(r"金豆不足|可用金豆不足|积分不足|余额不足")
 ACTIVITY_ACCESS_ID_RE = re.compile(r"activityAccessId\s*:\s*['\"]([A-Fa-f0-9]{32})['\"]")
@@ -746,11 +758,18 @@ def current_login_cookies(context: BrowserContext) -> dict[str, str]:
 
 
 def detect_password_error(page: Page) -> bool:
-    try:
-        body_text = page.locator("body").inner_text(timeout=2_000)
-        return bool(PASSWORD_ERROR_RE.search(body_text))
-    except Exception:
-        return False
+    for selector in LOGIN_ERROR_SELECTORS:
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 10)):
+                message = locator.nth(index)
+                if message.is_visible(timeout=250) and PASSWORD_ERROR_RE.search(
+                    message.inner_text(timeout=500).strip()
+                ):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def login_passport(page: Page, context: BrowserContext, account: str, password: str) -> dict[str, str]:

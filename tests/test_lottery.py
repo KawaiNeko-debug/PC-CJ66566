@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from unittest.mock import MagicMock
 
 from lottery import (
     DEFAULT_ACTIVITY_ACCESS_ID,
@@ -12,6 +13,7 @@ from lottery import (
     VOUCHER_DETAIL_PATH,
     PrizeRecord,
     api_succeeded,
+    detect_password_error,
     derive_status,
     is_insufficient_points,
     parse_blind_box_coupons,
@@ -22,6 +24,29 @@ from lottery import (
     run_draw_exchange_cycle,
     write_result,
 )
+
+
+class LoginFailureDetectionTests(unittest.TestCase):
+    def page_with_visible_error(self, text):
+        page = MagicMock()
+        locator = MagicMock()
+        item = MagicMock()
+        locator.count.return_value = 1
+        locator.nth.return_value = item
+        item.is_visible.return_value = True
+        item.inner_text.return_value = text
+        page.locator.return_value = locator
+        return page
+
+    def test_generic_login_failure_copy_does_not_mean_wrong_password(self):
+        page = self.page_with_visible_error("登录失败，请稍后重试")
+        self.assertFalse(detect_password_error(page))
+        self.assertNotIn("body", [call.args[0] for call in page.locator.call_args_list])
+
+    def test_explicit_account_password_errors_are_detected(self):
+        for text in ("账号或密码错误", "用户名或密码不正确，请重试", "密码错误"):
+            with self.subTest(text=text):
+                self.assertTrue(detect_password_error(self.page_with_visible_error(text)))
 
 
 class LotteryParsingTests(unittest.TestCase):

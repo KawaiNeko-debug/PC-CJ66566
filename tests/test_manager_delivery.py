@@ -49,6 +49,11 @@ class LogTests(unittest.TestCase):
         self.assertEqual(value["initial_chances"], 2)
         self.assertTrue(value["retryable"])
 
+    def test_generic_login_timeout_is_not_reported_as_bad_credentials(self):
+        from excel_manager.safe_logs import failure_reason
+        self.assertEqual(failure_reason("等待 Passport 登录完成超时"), "页面或接口等待超时")
+        self.assertEqual(failure_reason("账号或密码错误"), "登录页明确拒绝了账号或密码")
+
 
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
