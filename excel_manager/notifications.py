@@ -106,11 +106,11 @@ class Notifications:
         round_number = row["round"] or 1
         if not row["run"]:
             if not row["sha"] or not row["dispatch_started"]:
-                _, sha = github.preflight()
+                branch, sha = github.preflight()
                 # The report runner must download this batch's ciphertext input from a release.
                 github.ensure_release(batch, info["sha"])
                 self.update(batch, route="github", round=round_number, sha=sha, dispatch_started=time.time())
-                github.dispatch_notification(batch, round_number, "main")
+                github.dispatch_notification(batch, round_number, branch)
                 return "pending", "已启动 GitHub 报告推送，沿用仓库 TG Secrets"
             run = github.discover_notification(batch, round_number, row["sha"])
             if not run:
