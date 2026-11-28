@@ -123,6 +123,9 @@ class App:
         if path:
             self.source.set(path)
             self.refresh()
+            if self.accounts:
+                eligible = sum(account.eligible for account in self.accounts)
+                self.status.set(f"已读取“签到汇总”：去重账号 {len(self.accounts)} 个，符合条件 {eligible} 个；已忽略空账号行及其他工作表")
 
     def refresh(self):
         try:
@@ -155,6 +158,8 @@ class App:
             self.save_settings()
         except Exception as error:
             self.accounts = []
+            self.table.delete(*self.table.get_children())
+            self.stats.set("")
             self.status.set(str(error) if isinstance(error, ValueError) else "无法读取表格，请检查文件路径或占用情况")
 
     def preview(self):
