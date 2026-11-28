@@ -11,6 +11,7 @@ from lottery import (
     DEFAULT_ACTIVITY_CODE,
     EXCHANGE_CHANCE_PATH,
     VOUCHER_DETAIL_PATH,
+    LotteryError,
     PrizeRecord,
     api_succeeded,
     detect_password_error,
@@ -22,6 +23,7 @@ from lottery import (
     parse_lucky_count,
     parse_turn_prizes,
     run_draw_exchange_cycle,
+    solve_login_slider,
     write_result,
 )
 
@@ -47,6 +49,22 @@ class LoginFailureDetectionTests(unittest.TestCase):
         for text in ("账号或密码错误", "用户名或密码不正确，请重试", "密码错误"):
             with self.subTest(text=text):
                 self.assertTrue(detect_password_error(self.page_with_visible_error(text)))
+
+    def test_login_slider_gets_exactly_one_full_retry(self):
+        with patch.dict(os.environ, {"SLIDER_MAX_ATTEMPTS": "8", "SLIDER_LOGIN_RETRIES": "1"}), \
+             patch("lottery.solve_slider", side_effect=[LotteryError("滑块验证未通过"), None]) as solve, \
+             patch("lottery.random_delay"):
+            solve_login_slider(MagicMock())
+        self.assertEqual(solve.call_count, 2)
+        self.assertEqual(solve.call_args.kwargs, {"max_attempts": 8})
+
+    def test_login_slider_stops_after_second_failure(self):
+        with patch.dict(os.environ, {"SLIDER_MAX_ATTEMPTS": "8", "SLIDER_LOGIN_RETRIES": "1"}), \
+             patch("lottery.solve_slider", side_effect=LotteryError("滑块验证未通过")) as solve, \
+             patch("lottery.random_delay"):
+            with self.assertRaisesRegex(LotteryError, "滑块验证未通过"):
+                solve_login_slider(MagicMock())
+        self.assertEqual(solve.call_count, 2)
 
 
 class LotteryParsingTests(unittest.TestCase):

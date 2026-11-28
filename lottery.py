@@ -753,6 +753,25 @@ def solve_slider(page: Page, max_attempts: int = 8) -> None:
     raise LotteryError("滑块验证未通过")
 
 
+def solve_login_slider(page: Page) -> None:
+    max_attempts = max(1, env_int("SLIDER_MAX_ATTEMPTS", 8))
+    retries = min(1, max(0, env_int("SLIDER_LOGIN_RETRIES", 1)))
+    for attempt in range(retries + 1):
+        try:
+            solve_slider(page, max_attempts=max_attempts)
+            return
+        except LotteryError as exc:
+            if attempt >= retries or "滑块验证未通过" not in str(exc):
+                raise
+            log("本轮滑块验证未通过，刷新挑战后仅补试一次")
+            random_delay(
+                env_float("SLIDER_RETRY_DELAY_MIN", 3.0),
+                env_float("SLIDER_RETRY_DELAY_MAX", 6.0),
+                "等待登录滑块挑战刷新",
+            )
+    raise LotteryError("滑块验证未通过")
+
+
 def current_login_cookies(context: BrowserContext) -> dict[str, str]:
     return {item["name"]: item["value"] for item in context.cookies() if item.get("value")}
 
@@ -858,7 +877,7 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
             slider_visible = False
         if slider_visible:
             slider_attempts += 1
-            solve_slider(page, max_attempts=max(1, env_int("SLIDER_MAX_ATTEMPTS", 8)))
+            solve_login_slider(page)
             next_log = time.time() + 15
             continue
 
@@ -949,7 +968,7 @@ def login_mobile(page: Page, account: str, password: str) -> str:
             if detect_password_error(page):
                 raise LotteryError("账号或密码错误")
             if _slider_is_visible(page.locator("#aliyunCaptcha-sliding-slider")):
-                solve_slider(page, max_attempts=max(1, env_int("SLIDER_MAX_ATTEMPTS", 8)))
+                solve_login_slider(page)
                 continue
             on_mobile = urlsplit(page.url).hostname == urlsplit(mobile_origin).hostname
             if on_mobile:
