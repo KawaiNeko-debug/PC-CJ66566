@@ -81,6 +81,12 @@ ACTIVITY_ACCESS_ID_RE = re.compile(r"activityAccessId\s*:\s*['\"]([A-Fa-f0-9]{32
 LOTTERY_ACTIVITY_ID_RE = re.compile(r"lotteryActivityId\s*:\s*['\"]([A-Za-z0-9_-]+)['\"]")
 ACTIVITY_NAME_RE = re.compile(r"activityName\s*:\s*['\"]([^'\"]+)['\"]")
 UTC_PLUS_8 = timezone(timedelta(hours=8))
+EXECUTION_OBSERVER: Callable[[str, dict[str, Any]], None] | None = None
+
+
+def execution_event(stage: str, data: dict[str, Any]) -> None:
+    if EXECUTION_OBSERVER is not None:
+        EXECUTION_OBSERVER(stage, data)
 
 
 class LotteryError(RuntimeError):
@@ -1240,9 +1246,13 @@ class CampaignClient:
     def request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if env_bool("TOKEN_CHECK_ONLY") and path not in {USER_INFO_PATH, LUCKY_COUNT_PATH}:
             raise LotteryError("只读验证禁止调用抽奖、兑换或盲盒接口")
-        if self.is_3d:
-            return self._request_3d(method, path, payload)
-        return self._request_page(method, path, payload)
+        mutation = path in {TURN_PATH, EXCHANGE_CHANCE_PATH}
+        if mutation:
+            execution_event("mutation_pending", {"operation": "draw" if path == TURN_PATH else "exchange"})
+        result = self._request_3d(method, path, payload) if self.is_3d else self._request_page(method, path, payload)
+        if mutation:
+            execution_event("mutation_response", {"operation": "draw" if path == TURN_PATH else "exchange", "payload": result})
+        return result
 
     def _request_page(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -1478,6 +1488,7 @@ def execute_account(account: str, password: str, account_index: int) -> dict[str
             result["activity_name"] = client.activity_name
             result["activity_code"] = client.activity_code
             result["activity_access_id"] = client.activity_access_id
+            execution_event("configuration", {"activity_code": client.activity_code})
             result["initial_points"] = safe_int(user_body.get("canUseVoucher"), 0)
 
             result["blind_box_detail"] = "周年活动不查询旧活动盲盒"
@@ -1541,6 +1552,7 @@ def execute_account(account: str, password: str, account_index: int) -> dict[str
             checkpoint = os.getenv("LOTTERY_CHECKPOINT_PATH", "").strip()
             if checkpoint:
                 write_result(Path(checkpoint), result)
+            execution_event("result", result)
             context.close()
             browser.close()
     return result

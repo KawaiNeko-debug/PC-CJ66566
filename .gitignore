@@ -6,3 +6,10 @@ __pycache__/
 artifacts/
 merged/
 result.json
+.venv/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+exchange/
+runner-key.json
+reports/

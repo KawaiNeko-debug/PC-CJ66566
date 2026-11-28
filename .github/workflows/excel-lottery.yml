@@ -1,0 +1,144 @@
+name: Excel账号抽奖
+run-name: Excel batch ${{ inputs.batch_id }}-${{ inputs.slot_start }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_id:
+        description: 本机生成的随机批次编号
+        required: true
+        type: string
+      slot_start:
+        description: 槽位起始编号
+        required: true
+        type: string
+      account_count:
+        description: 本次运行槽位数量（最多200）
+        required: true
+        type: string
+      result_public_key:
+        description: 本机结果加密公钥
+        required: true
+        type: string
+      activity_code:
+        description: 活动码
+        required: true
+        default: LAJH1
+        type: string
+      simulation:
+        description: 虚构账号传输验证（不登录、不兑换、不抽奖）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检查公开参数
+        env:
+          BATCH: ${{ inputs.batch_id }}
+          START: ${{ inputs.slot_start }}
+          COUNT: ${{ inputs.account_count }}
+          PUBLIC: ${{ inputs.result_public_key }}
+          ACTIVITY: ${{ inputs.activity_code }}
+        shell: python
+        run: |
+          import os, re, base64
+          assert re.fullmatch(r"[a-f0-9]{32}", os.environ["BATCH"])
+          assert int(os.environ["START"]) > 0
+          assert 1 <= int(os.environ["COUNT"]) <= 200
+          assert len(base64.urlsafe_b64decode(os.environ["PUBLIC"])) == 32
+          assert re.fullmatch(r"[A-Za-z0-9_-]+", os.environ["ACTIVITY"])
+
+  round1:
+    needs: [validate]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' }}
+    uses: ./.github/workflows/excel-round.yml
+    with:
+      batch_id: ${{ inputs.batch_id }}
+      slot_start: ${{ inputs.slot_start }}
+      account_count: ${{ inputs.account_count }}
+      result_public_key: ${{ inputs.result_public_key }}
+      activity_code: ${{ inputs.activity_code }}
+      simulation: ${{ inputs.simulation }}
+      attempt: 1
+    secrets:
+      BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+
+  round2:
+    needs: [round1]
+    if: ${{ always() && !cancelled() && needs.round1.result != 'cancelled' }}
+    uses: ./.github/workflows/excel-round.yml
+    with:
+      batch_id: ${{ inputs.batch_id }}
+      slot_start: ${{ inputs.slot_start }}
+      account_count: ${{ inputs.account_count }}
+      result_public_key: ${{ inputs.result_public_key }}
+      activity_code: ${{ inputs.activity_code }}
+      simulation: ${{ inputs.simulation }}
+      attempt: 2
+    secrets:
+      BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+
+  round3:
+    needs: [round2]
+    if: ${{ always() && !cancelled() && needs.round2.result != 'cancelled' }}
+    uses: ./.github/workflows/excel-round.yml
+    with:
+      batch_id: ${{ inputs.batch_id }}
+      slot_start: ${{ inputs.slot_start }}
+      account_count: ${{ inputs.account_count }}
+      result_public_key: ${{ inputs.result_public_key }}
+      activity_code: ${{ inputs.activity_code }}
+      simulation: ${{ inputs.simulation }}
+      attempt: 3
+    secrets:
+      BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+
+  round4:
+    needs: [round3]
+    if: ${{ always() && !cancelled() && needs.round3.result != 'cancelled' }}
+    uses: ./.github/workflows/excel-round.yml
+    with:
+      batch_id: ${{ inputs.batch_id }}
+      slot_start: ${{ inputs.slot_start }}
+      account_count: ${{ inputs.account_count }}
+      result_public_key: ${{ inputs.result_public_key }}
+      activity_code: ${{ inputs.activity_code }}
+      simulation: ${{ inputs.simulation }}
+      attempt: 4
+    secrets:
+      BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+
+  check:
+    needs: [validate, round1, round2, round3, round4]
+    if: always() && !cancelled() && needs.validate.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: returned
+      - name: 检查最终状态
+        env:
+          ACCOUNT_COUNT: ${{ inputs.account_count }}
+          SLOT_START: ${{ inputs.slot_start }}
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          latest = {}
+          for path in Path("returned").rglob("status.json"):
+              row = json.loads(path.read_text())
+              if row["slot"] not in latest or row["attempt"] > latest[row["slot"]]["attempt"]:
+                  latest[row["slot"]] = row
+          first = int(os.environ["SLOT_START"])
+          count = int(os.environ["ACCOUNT_COUNT"])
+          failed = sum(not latest.get(slot, {}).get("success") for slot in range(first, first+count))
+          print(f"最终失败或待确认槽位数：{failed}/{count}")
+          raise SystemExit(1 if failed else 0)
