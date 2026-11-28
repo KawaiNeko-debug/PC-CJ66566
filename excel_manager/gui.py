@@ -18,6 +18,9 @@ from .controller import Controller
 from .storage import Store, now, protect
 
 
+DEFAULT_REPOSITORY = "KawaiNeko-debug/PC-CJ66566"
+
+
 HELP = """使用流程
 1. 首次在终端执行 gh auth login，登录有仓库写权限的 GitHub 账号。
 2. 选择 Excel；只读“签到汇总”，按“客编/密码/签到情况”表头识别。
@@ -61,7 +64,7 @@ class App:
         self.root.geometry("1160x760")
         self.root.minsize(1080, 620)
         self.source = tk.StringVar()
-        self.repo = tk.StringVar()
+        self.repo = tk.StringVar(value=DEFAULT_REPOSITORY)
         self.activity = tk.StringVar(value="LAJH1")
         self.brand = tk.StringVar(value=os.getenv("BRAND_TOKEN", ""))
         self.count = tk.StringVar(value="1")
@@ -71,17 +74,8 @@ class App:
             setting = self.store.db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
             if setting:
                 variable.set(setting[0])
-        if not self.repo.get():
-            try:
-                import subprocess
-                remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=Path(__file__).resolve().parents[1],
-                                        capture_output=True, text=True, timeout=5,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
-                match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", remote)
-                if match:
-                    self.repo.set(match[1])
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        if not self.repo.get().strip():
+            self.repo.set(DEFAULT_REPOSITORY)
         frame = ttk.Frame(root, padding=14)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
