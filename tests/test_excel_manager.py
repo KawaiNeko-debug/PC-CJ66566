@@ -47,6 +47,29 @@ class WorkspaceTest(unittest.TestCase):
 
 
 class ImportTests(WorkspaceTest):
+    def test_wide_signin_summary_layout_with_blank_rows(self):
+        """The supplied export keeps credentials in D/E/I among many columns."""
+        path = self.root / "wide-source.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "签到汇总"
+        headers = [f"字段{i}" for i in range(1, 99)]
+        headers[3], headers[4], headers[8] = "客编", "密码", "签到情况"
+        sheet.append(headers)
+        row = [None] * 98
+        row[0], row[1], row[3], row[4], row[8] = 189, 2510, "DEMO001A", "fiction.pass.", "签到成功"
+        sheet.append(row)
+        sheet.append([None] * 98)
+        workbook.create_sheet("Sheet2")
+        workbook.save(path)
+        workbook.close()
+
+        accounts = read_accounts(path)
+        self.assertEqual(len(accounts), 1)
+        self.assertTrue(accounts[0].eligible)
+        self.assertEqual(accounts[0].customer, "DEMO001A")
+        self.assertEqual(accounts[0].password, "fiction.pass.")
+
     def test_only_target_sheet_exact_status_and_password_punctuation(self):
         path = self.book([
             ["签到成功", " one.pass. ", "A001"],
