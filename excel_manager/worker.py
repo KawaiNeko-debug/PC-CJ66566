@@ -12,6 +12,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
 from .protocol import binding, decoded, encoded, private, public, seal, signed, unseal
+from .safe_logs import failure_reason, runner_log, safe_message
 
 
 def atomic(path, value):
@@ -38,7 +39,7 @@ def prepare(directory, key_path):
     atomic(Path(directory) / "ticket.json", ticket)
 
 
-def github_input(context, deadline):
+def github_input(context, deadline, max_bytes=1_000_000):
     repository = os.environ["GITHUB_REPOSITORY"]
     tag = "transport-" + context["batch"]
     headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
@@ -49,7 +50,7 @@ def github_input(context, deadline):
                 name = f"in-{context['run']}-{context['slot']}-{context['attempt']}.json"
                 asset = next((a for a in response.json().get("assets", []) if a["name"] == name), None)
                 if asset:
-                    if asset["size"] > 1_000_000:
+                    if asset["size"] > max_bytes:
                         raise ValueError("密文过大")
                     download = requests.get(asset["url"], headers=dict(headers, Accept="application/octet-stream"), timeout=20)
                     download.raise_for_status()
@@ -72,7 +73,12 @@ def child_execute(connection, payload, simulation):
         os.environ.update(LOTTERY_MODE="campaign", TOKEN_CHECK_ONLY="false", HEADLESS="true", GROUP_NAME="excel")
         import lottery
 
-        lottery.log = lambda message: None
+        def log(message):
+            cleaned = safe_message(message, payload["customer"], payload["password"])
+            if cleaned:
+                connection.send(("log", {"message": cleaned}))
+
+        lottery.log = log
 
         def observe(stage, data):
             connection.send((stage, data))
@@ -82,6 +88,7 @@ def child_execute(connection, payload, simulation):
 
         lottery.EXECUTION_OBSERVER = observe
         if simulation:
+            log("已提交模拟登录表单（虚构账号，不访问活动接口）")
             # Real login and network APIs are not invoked in transport verification.
             if int(os.environ["ATTEMPT"]) < 3:
                 result = {"success": False, "status": "failed", "detail": "模拟登录失败", "prizes": [], "draw_count": 0}
@@ -101,6 +108,7 @@ class Progress:
         self.payload = payload
         self.result = dict(payload.get("previous") or {})
         self.result.update(success=False, status="failed", uncertain=False)
+        self.result.pop("detail", None)
         self.prizes = list(self.result.get("prizes") or [])
         self.draws = int(self.result.get("draw_count") or 0)
         self.exchanges = int(self.result.get("exchange_succeeded") or 0)
@@ -138,10 +146,15 @@ class Progress:
             self.stage = "请求已确认"
         elif stage == "result":
             # Whitelist fields; raw errors, passwords, customer codes and sessions are discarded.
-            for name in ("success", "status", "initial_points", "final_points", "initial_chances",
-                         "remaining_chances", "final_chance_check", "unfinished", "activity_code"):
+            for name in ("success", "status", "final_points", "remaining_chances", "final_chance_check",
+                         "unfinished", "activity_code", "exchange_used_before", "exchange_max",
+                         "blind_box_coupons", "blind_box_can_popup", "blind_box_detail"):
                 if name in data:
                     self.result[name] = data[name]
+            for name in ("initial_points", "initial_chances"):
+                if name not in self.result and name in data:
+                    self.result[name] = data[name]
+            self.result["detail"] = "已完成" if data.get("success") else failure_reason(data.get("detail", ""))
             self.finished = True
             self.stage = "已完成" if data.get("success") else "执行失败"
         elif stage == "child_error":
@@ -156,7 +169,7 @@ class Progress:
                      uncertain=self.pending, stage=self.stage)
         from lottery import utc8_now
         value["completed_at"] = utc8_now().strftime("%Y-%m-%d %H:%M:%S")
-        value["detail"] = "请求已提交但结果待确认" if self.pending else self.stage
+        value["detail"] = "请求已提交但结果待确认" if self.pending else self.result.get("detail") or self.stage
         value["retryable"] = not self.pending and not value.get("success")
         return value
 
@@ -185,6 +198,7 @@ def execute(directory, key_path, simulation=False, seconds=300):
     default = {"success": False, "status": "failed", "retryable": True, "uncertain": False,
                "stage": "等待本机超时", "detail": "本机未传递数据", "draw_count": 0, "prizes": []}
     persist(directory, context, recipient, signer, default)
+    runner_log(context, "等待本机传递账号，最长 600 秒；账号执行另限时 300 秒")
     try:
         payload = unseal(decryptor, github_input(context, time.monotonic() + 600), context)
         if payload.get("slot") != context["slot"] or payload.get("activity") != os.environ["ACTIVITY_CODE"]:
@@ -194,9 +208,11 @@ def execute(directory, key_path, simulation=False, seconds=300):
         if payload.get("previous", {}).get("uncertain"):
             raise ValueError("待确认账号禁止重新提交")
         progress = Progress(payload)
+        runner_log(context, "已收到账号，开始执行" if context["attempt"] == 1 else "新 Runner 重试已开始，接续已确认的抽奖记录")
         if os.environ.get("DEPENDENCIES_OUTCOME") != "success":
             progress.stage = "安装依赖失败或超时"
             persist(directory, context, recipient, signer, progress.snapshot())
+            runner_log(context, progress.stage + "，转交下一轮新 Runner")
             return
         # Honour remaining per-account exchange quota across confirmed partial attempts.
         os.environ["LOTTERY_EXCHANGE_SAFETY_CAP"] = str(max(0, 3 - progress.exchanges))
@@ -212,10 +228,20 @@ def execute(directory, key_path, simulation=False, seconds=300):
                     stage, data = parent.recv()
                 except EOFError:
                     break
+                if stage == "log":
+                    cleaned = safe_message(data.get("message", ""), payload["customer"], payload["password"])
+                    if cleaned:
+                        runner_log(context, cleaned)
+                    continue
                 progress.handle(stage, data)
                 persist(directory, context, recipient, signer, progress.snapshot())
                 parent.send("saved")
+                if stage == "mutation_pending":
+                    runner_log(context, progress.stage)
+        if progress.finished:
+            process.join(timeout=2)
         if process.is_alive():
+            timed_out = time.monotonic() >= deadline
             if os.name == "nt":
                 process.kill()
             else:
@@ -223,12 +249,19 @@ def execute(directory, key_path, simulation=False, seconds=300):
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     process.kill()
-            progress.stage = "账号执行超过 300 秒" if not progress.finished else progress.stage
+            if not progress.finished:
+                progress.stage = "账号执行超过 300 秒" if timed_out else "账号进程通信中断"
+                runner_log(context, "达到 300 秒执行上限，已终止账号进程" if timed_out else "账号通信中断，终止本轮进程")
+            else:
+                runner_log(context, "执行结果已保存，终止未退出的浏览器清理进程")
         process.join(timeout=5)
         parent.close()
-        if not progress.finished and progress.stage not in {"账号执行超过 300 秒", "执行中断"}:
+        if not progress.finished and progress.stage not in {"账号执行超过 300 秒", "执行中断", "账号进程通信中断"}:
             progress.stage = "账号进程提前退出"
         persist(directory, context, recipient, signer, progress.snapshot())
+        result = progress.snapshot()
+        action = "已完成" if result["success"] else "结果待确认，不自动重抽" if result["uncertain"] else "转交下一轮新 Runner" if context["attempt"] < 4 else "已耗尽 3 次重试"
+        runner_log(context, f"{action}；累计抽奖 {progress.draws} 次，兑换 {progress.exchanges} 次；{result['detail']}")
     except BaseException:
         if "process" in locals() and process.is_alive():
             process.kill()
@@ -238,6 +271,7 @@ def execute(directory, key_path, simulation=False, seconds=300):
             persist(directory, context, recipient, signer, progress.snapshot())
         else:
             persist(directory, context, recipient, signer, default)
+        runner_log(context, "本轮执行中断，状态已保存；后续按是否已提交请求决定重试")
 
 
 def plan_round(root, count, attempt, start=1):
@@ -251,6 +285,7 @@ def plan_round(root, count, attempt, start=1):
     for slot in range(start, start + count):
         row = statuses.get(slot)
         if row and (row["success"] or row["uncertain"] or not row["retryable"]):
+            print(f"账号槽位 {slot}：{'已完成' if row['success'] else '请求结果待确认，停止自动重抽' if row['uncertain'] else '不满足重试条件'}", flush=True)
             continue
         # No returned status after a previous attempt: it may have submitted a request.
         if not row and attempt > 1:
@@ -258,6 +293,7 @@ def plan_round(root, count, attempt, start=1):
         if row and row["attempt"] != attempt - 1:
             continue
         selected.append({"slot": slot})
+    print(f"第 {attempt}/4 轮：选中 {len(selected)}/{count} 个账号；{'首次执行' if attempt == 1 else '每个账号使用新 Runner 重试'}", flush=True)
     return {"include": selected}
 
 

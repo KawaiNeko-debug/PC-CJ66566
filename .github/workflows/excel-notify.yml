@@ -1,0 +1,66 @@
+name: Excel报告推送
+run-name: Excel report ${{ inputs.batch_id }}-${{ inputs.delivery_round }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_id:
+        description: 本机批次编号（不包含账号）
+        required: true
+        type: string
+      delivery_round:
+        description: 报告补发轮次（不执行抽奖）
+        required: true
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BATCH_ID: ${{ inputs.batch_id }}
+      SLOT: '0'
+      ATTEMPT: '1'
+    steps:
+      - name: 检查批次编号
+        shell: python
+        run: |
+          import os, re
+          assert re.fullmatch(r"[a-f0-9]{32}", os.environ["BATCH_ID"])
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 安装报告依赖
+        timeout-minutes: 4
+        run: python -m pip install cryptography==46.0.3 requests==2.32.4 openpyxl==3.1.5
+      - name: 接收报告准备
+        run: python -m excel_manager.worker prepare --key-path "$RUNNER_TEMP/report-key.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-ticket
+          path: exchange/ticket.json
+          retention-days: 1
+      - name: 推送 Telegram 汇总及 XLSX
+        timeout-minutes: 14
+        env:
+          NOTIFICATION_KEY_PATH: ${{ runner.temp }}/report-key.json
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TG_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.TG_CHAT_ID }}
+        run: python -m excel_manager.notify_worker
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: notification-status
+          path: exchange/notification.json
+          retention-days: 7
+          if-no-files-found: warn
+      - name: 清理临时报告及密钥
+        if: always()
+        run: rm -f "$RUNNER_TEMP/report-key.json" exchange/lottery-summary.xlsx

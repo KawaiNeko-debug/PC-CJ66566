@@ -83,6 +83,19 @@ class GitHub:
             raise ValueError("发现重复批次运行，停止发送账号")
         return matches[0] if matches else None
 
+    def dispatch_notification(self, batch, round_number, branch):
+        self.api(f"repos/{self.repository}/actions/workflows/excel-notify.yml/dispatches", "POST", {
+            "ref": branch, "inputs": {"batch_id": batch, "delivery_round": str(round_number)},
+        })
+
+    def discover_notification(self, batch, round_number, sha):
+        runs = self.api(f"repos/{self.repository}/actions/workflows/excel-notify.yml/runs?per_page=100")["workflow_runs"]
+        title = f"Excel report {batch}-{round_number}"
+        matches = [r for r in runs if r.get("display_title") == title and r["head_sha"] == sha and r["event"] == "workflow_dispatch"]
+        if len(matches) > 1:
+            raise ValueError("发现重复报告推送任务，请检查运行记录")
+        return matches[0] if matches else None
+
     def run(self, run):
         return self.api(f"repos/{self.repository}/actions/runs/{run}")
 

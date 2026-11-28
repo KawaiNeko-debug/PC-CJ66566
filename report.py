@@ -601,8 +601,8 @@ def split_telegram_text(text: str, limit: int = 3500) -> list[str]:
     return chunks or [""]
 
 
-def send_telegram_message(text: str) -> bool:
-    token, chat_id = telegram_credentials()
+def send_telegram_message(text: str, *, credentials: tuple[str, str] | None = None) -> bool:
+    token, chat_id = credentials if credentials is not None else telegram_credentials()
     if not token or not chat_id:
         print("[telegram] 跳过文本汇总: 未配置 Bot Token 或 Chat ID", flush=True)
         return False
@@ -626,8 +626,8 @@ def send_telegram_message(text: str) -> bool:
     return ok
 
 
-def send_telegram_document(path: Path) -> bool:
-    token, chat_id = telegram_credentials()
+def send_telegram_document(path: Path, *, credentials: tuple[str, str] | None = None) -> bool:
+    token, chat_id = credentials if credentials is not None else telegram_credentials()
     if not token or not chat_id:
         print("[telegram] 跳过 XLSX: 未配置 Bot Token 或 Chat ID", flush=True)
         return False

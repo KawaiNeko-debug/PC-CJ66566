@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 from .accounts import read_accounts
 from .controller import Controller
+from .notifications import Notifications, records
 from .storage import Store, now, protect
 
 
@@ -39,7 +40,8 @@ HELP = """使用流程
 图形界面、日志不显示密码；GitHub 只上传密文。执行机器仍需要临时解密账号。
 活动域名继续用 BRAND_TOKEN 配置；旧账号组工作流仍可独立使用。
 GitHub 仓库继续保留已有 BRAND_TOKEN；新的入口不读取任何账号 Secret。
-Telegram 可在本机设置，Token 用 Windows DPAPI 加密保存；仅本地发送报告。
+Telegram 默认沿用仓库已有 TG Secrets；本机设置 Token 和 Chat ID 时优先由本机发送。
+发送失败自动补发三次；界面显示发送状态，也可点“补发TG”，只发报告、不重新抽奖。
 """
 
 
@@ -91,7 +93,8 @@ class App:
         ttk.Spinbox(controls, from_=1, to=100000, textvariable=self.count, width=8).pack(side="left", padx=8)
         buttons = [("预览批次", self.preview), ("启动 GitHub 抽奖", self.start), ("恢复同步", self.resume),
                    ("刷新状态", self.refresh), ("标记已使用", self.mark), ("导出报告", self.export),
-                   ("Telegram", self.telegram_settings), ("帮助", lambda: messagebox.showinfo("使用说明", HELP))]
+                   ("Telegram", self.telegram_settings), ("补发TG", self.resend_telegram),
+                   ("帮助", lambda: messagebox.showinfo("使用说明", HELP))]
         for label, command in buttons:
             ttk.Button(controls, text=label, command=command).pack(side="left", padx=3)
         ttk.Label(frame, textvariable=self.stats, wraplength=1100).grid(row=5, column=0, columnspan=3, sticky="w", pady=8)
@@ -237,7 +240,7 @@ class App:
             store = Store(self.path)
             try:
                 controller = Controller(store)
-                batches = [r[0] for r in store.db.execute("SELECT id FROM batches WHERE done!=2")]
+                batches = [r[0] for r in store.db.execute("SELECT id FROM batches WHERE done!=2 OR reported=0")]
                 if not batches:
                     self.events.put(("status", "没有未完成批次；已完成批次可导出报告"))
                 self.sync_loop(controller, batches)
@@ -247,6 +250,7 @@ class App:
 
     def sync_loop(self, controller, batches):
         failures = 0
+        reports = {}
         while batches and not self.stop.is_set():
             for batch in list(batches):
                 try:
@@ -257,13 +261,18 @@ class App:
                     self.events.put(("refresh", None))
                     row = controller.store.db.execute("SELECT done FROM batches WHERE id=?", (batch,)).fetchone()
                     if row[0]:
-                        path = export_batch(controller.store, batch, self.directory / "reports")
-                        self.events.put(("status", "报告已保存：" + str(path)))
-                        controller.cleanup(batch)
-                        batches.remove(batch)
+                        if batch not in reports:
+                            reports[batch] = export_batch(controller.store, batch, self.directory / "reports", send=False)
+                        notify_state, notify_text = Notifications(controller.store).sync(batch, reports[batch])
+                        self.events.put(("status", "报告已保存；" + notify_text))
+                        if notify_state == "sent":
+                            controller.cleanup(batch)
+                            batches.remove(batch)
+                        elif notify_state in {"failed", "unconfigured"}:
+                            batches.remove(batch)
                 except Exception:
                     failures += 1
-                    self.events.put(("status", "网络同步暂未完成，保留账号预留状态，稍后自动重连"))
+                    self.events.put(("status", "网络同步或报告推送暂未完成，保留进度，稍后自动重连"))
             self.stop.wait(min(60, 12 + failures * 5))
 
     def drain(self):
@@ -305,6 +314,21 @@ class App:
             except Exception:
                 self.status.set("导出失败，请检查文件是否被 Excel 占用")
 
+    def resend_telegram(self):
+        def work():
+            store = Store(self.path)
+            try:
+                row = store.db.execute("SELECT id FROM batches WHERE done>0 AND reported=0 ORDER BY created DESC LIMIT 1").fetchone()
+                if not row:
+                    self.events.put(("status", "没有未发送的已完成批次；已发送报告不会重复推送"))
+                    return
+                batch = row[0]
+                Notifications(store).reset(batch)
+                self.sync_loop(Controller(store), [batch])
+            finally:
+                store.close()
+        self.background(work)
+
     def telegram_settings(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("本机 Telegram 配置（可选）")
@@ -317,7 +341,8 @@ class App:
             self.store.db.execute("INSERT OR REPLACE INTO settings VALUES('telegram',?)", (protect(payload),))
             self.store.db.commit()
             dialog.destroy()
-        ttk.Button(dialog, text="保存/留空禁用", command=save).grid(row=2, column=1, pady=10)
+        ttk.Label(dialog, text="留空则沿用仓库 TG Secrets；本机配置优先。").grid(row=2, column=0, columnspan=2, padx=10)
+        ttk.Button(dialog, text="保存", command=save).grid(row=3, column=1, pady=10)
 
     def close(self):
         if self.busy() and not messagebox.askyesno("暂停本机同步", "远程已发出的操作仍可能完成；下次打开需恢复同步。关闭窗口？"):
@@ -328,22 +353,13 @@ class App:
 
 
 def export_batch(store, batch, directory, send=True):
-    from report import build_telegram_summary, send_telegram_document, send_telegram_message, write_xlsx
+    from report import write_xlsx
     from openpyxl import load_workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     directory.mkdir(parents=True, exist_ok=True)
     info = store.db.execute("SELECT * FROM batches WHERE id=?", (batch,)).fetchone()
-    rows = []
+    rows = records(store, batch)
     ledger = []
-    for slot in store.db.execute("SELECT * FROM slots WHERE batch=? ORDER BY slot", (batch,)):
-        result = json.loads(slot["result"] or "{}")
-        state = store.state(info["activity"], slot["customer"])
-        result.update(account_index=slot["slot"], customer_code=slot["customer"],
-                      masked_username=slot["customer"][:3] + "****" + slot["customer"][-3:],
-                      retry_count=max(0, slot["attempt"] - 1))
-        if not result.get("success"):
-            result["detail"] = f"已重试 {result['retry_count']} 次；{result.get('detail') or state}"
-        rows.append(result)
     for account in store.db.execute("SELECT * FROM accounts WHERE activity=? ORDER BY customer", (info["activity"],)):
         ledger.append((account["customer"], account["state"], account["updated"], "人工标记" if account["manual"] else "程序记录"))
     path = directory / f"lottery-{batch[:8]}-{now()[:10]}.xlsx"
@@ -364,27 +380,7 @@ def export_batch(store, batch, directory, send=True):
     workbook.save(path)
     workbook.close()
     if send and not info["reported"]:
-        setting = store.db.execute("SELECT value FROM settings WHERE name='telegram'").fetchone()
-        if setting:
-            value = json.loads(protect(setting[0], decrypt=True))
-            if value["token"] and value["chat"]:
-                previous = {name: os.environ.get(name) for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")}
-                try:
-                    os.environ.update(TELEGRAM_BOT_TOKEN=value["token"], TELEGRAM_CHAT_ID=value["chat"])
-                    import contextlib
-                    import io
-                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                        sent = send_telegram_message(build_telegram_summary(rows))
-                        sent = send_telegram_document(path) and sent
-                    if sent:
-                        store.db.execute("UPDATE batches SET reported=1 WHERE id=?", (batch,))
-                        store.db.commit()
-                finally:
-                    for name, item in previous.items():
-                        if item is None:
-                            os.environ.pop(name, None)
-                        else:
-                            os.environ[name] = item
+        Notifications(store).sync(batch, path)
     return path
 
 

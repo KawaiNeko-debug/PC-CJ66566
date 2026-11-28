@@ -193,6 +193,8 @@ class Controller:
             raise ValueError("任务未结束，不能清理传递附件")
         github = GitHub(info["repo"])
         runs = [r[0] for r in self.store.db.execute("SELECT run FROM runs WHERE batch=? AND run IS NOT NULL", (batch,))]
+        if self.store.db.execute("SELECT 1 FROM sqlite_master WHERE name='notification_runs'").fetchone():
+            runs += [r[0] for r in self.store.db.execute("SELECT run FROM notification_runs WHERE batch=?", (batch,))]
         github.cleanup(batch, runs)
         self.store.db.execute("UPDATE batches SET done=2,key=? WHERE id=?", (b"", batch))
         self.store.db.commit()
