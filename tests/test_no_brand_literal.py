@@ -16,7 +16,7 @@ class RepositoryLiteralTests(unittest.TestCase):
         for path in ROOT.rglob("*"):
             if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
                 continue
-            if any(part in {"__pycache__", ".ruff_cache", ".git"} for part in path.parts):
+            if any(part in {"__pycache__", ".ruff_cache", ".git", ".venv"} for part in path.parts):
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore").lower()
             if any(token in text for token in FORBIDDEN):

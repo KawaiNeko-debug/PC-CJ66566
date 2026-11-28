@@ -70,7 +70,8 @@ class GitHub:
 
     def dispatch(self, batch, offset, count, branch, public_key, activity, simulation):
         self.api(f"repos/{self.repository}/actions/workflows/excel-lottery.yml/dispatches", "POST", {
-            "ref": branch, "inputs": {"batch_id": batch, "slot_start": str(offset), "account_count": str(count),
+            # The temporary tag pins the exact preflight commit even after main advances.
+            "ref": "transport-" + batch, "inputs": {"batch_id": batch, "slot_start": str(offset), "account_count": str(count),
                 "result_public_key": public_key, "activity_code": activity, "simulation": str(simulation).lower()},
         })
 

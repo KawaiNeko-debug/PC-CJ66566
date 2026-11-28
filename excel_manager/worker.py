@@ -154,6 +154,8 @@ class Progress:
                      activity_name="20周年好运转盘", group_name="excel", prizes=self.prizes,
                      draw_count=self.draws, exchange_succeeded=self.exchanges,
                      uncertain=self.pending, stage=self.stage)
+        from lottery import utc8_now
+        value["completed_at"] = utc8_now().strftime("%Y-%m-%d %H:%M:%S")
         value["detail"] = "请求已提交但结果待确认" if self.pending else self.stage
         value["retryable"] = not self.pending and not value.get("success")
         return value

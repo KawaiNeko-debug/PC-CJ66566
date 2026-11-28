@@ -131,6 +131,8 @@ class Controller:
                         if result.get("customer_code") not in (None, slot["customer"]):
                             raise ValueError("加密结果中的账号不匹配")
                         result["account_index"] = slot["slot"]
+                        result["attempt_number"] = attempt
+                        result["simulation"] = simulation
                         self.store.apply(batch, slot["slot"], attempt, result)
                         db.execute("UPDATE messages SET applied=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
                         db.commit()
@@ -181,6 +183,8 @@ class Controller:
         if not remaining:
             self.store.finish(batch)
             return "批次已完成，可导出报告"
+        if not source:
+            return "源表暂不可读取：可继续收取结果，恢复原路径后继续发送账号"
         return "同步中（账号表需保持可读取；任务结束前请保持程序运行）"
 
     def cleanup(self, batch):

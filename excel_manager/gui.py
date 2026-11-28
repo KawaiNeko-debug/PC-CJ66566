@@ -32,8 +32,10 @@ HELP = """使用流程
 首次导入无法推断过去或其他程序的抽奖，请用“标记已使用”排除历史已抽账号。
 待确认状态不自动解锁；已部分抽奖账号也不进入新的批次。
 数据库记录保存在本机用户目录，密码只从源表内存读取，不写数据库。
+请保留用户目录中的 manager.sqlite3 及其关联文件，删除后无法恢复历史使用记录。
 图形界面、日志不显示密码；GitHub 只上传密文。执行机器仍需要临时解密账号。
 活动域名继续用 BRAND_TOKEN 配置；旧账号组工作流仍可独立使用。
+GitHub 仓库继续保留已有 BRAND_TOKEN；新的入口不读取任何账号 Secret。
 Telegram 可在本机设置，Token 用 Windows DPAPI 加密保存；仅本地发送报告。
 """
 
@@ -57,6 +59,7 @@ class App:
         self.thread = None
         self.root.title("Excel 账号抽奖管理")
         self.root.geometry("1160x760")
+        self.root.minsize(1080, 620)
         self.source = tk.StringVar()
         self.repo = tk.StringVar()
         self.activity = tk.StringVar(value="LAJH1")
@@ -68,6 +71,17 @@ class App:
             setting = self.store.db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
             if setting:
                 variable.set(setting[0])
+        if not self.repo.get():
+            try:
+                import subprocess
+                remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=Path(__file__).resolve().parents[1],
+                                        capture_output=True, text=True, timeout=5,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+                match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", remote)
+                if match:
+                    self.repo.set(match[1])
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         frame = ttk.Frame(root, padding=14)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
@@ -125,21 +139,25 @@ class App:
             for index, account in enumerate(self.accounts):
                 state = self.store.state(activity, account.customer)
                 counts["总数"] += 1
-                if not account.eligible:
+                counts[state] += 1
+                if not account.eligible or state == "已排除":
                     counts["排除"] += 1
-                else:
+                if account.eligible:
                     counts["合格"] += 1
-                    counts[state] += 1
+                    if state in {"未使用", "失败可重试"}:
+                        counts["可选"] += 1
                 stored = self.store.db.execute("SELECT * FROM accounts WHERE activity=? AND customer=?", (activity, account.customer)).fetchone()
                 recent = self.store.db.execute("SELECT s.* FROM slots s JOIN batches b ON b.id=s.batch WHERE b.activity=? AND s.customer=? ORDER BY b.created DESC LIMIT 1", (activity, account.customer)).fetchone()
                 result = json.loads(recent["result"] or "{}") if recent else {}
                 prizes = "、".join(str(p.get("title", "")) for p in result.get("prizes", []))
                 self.table.insert("", "end", iid=str(index), values=(account.masked, ",".join(map(str, account.rows)),
-                    "签到成功" if account.eligible else account.reason, state if account.eligible else "已排除",
+                    "签到成功" if account.eligible else account.reason, "已排除" if not account.eligible and state == "未使用" else state,
                     recent["attempt"] if recent else 0, prizes, stored["updated"] if stored else ""))
             self.stats.set(f"去重账号 {counts['总数']}  |  签到成功可读 {counts['合格']}  |  排除 {counts['排除']}  |  "
-                f"已使用 {counts['已使用']}  |  未使用可选 {counts['未使用'] + counts['失败可重试']}  |  "
+                f"表内已使用 {counts['已使用']}  |  未使用可选 {counts['可选']}  |  "
                 f"预留/执行中 {counts['已预留'] + counts['执行中']}  |  失败 {counts['失败可重试']}  |  待确认 {counts['结果待确认']}")
+            cumulative = self.store.db.execute("SELECT COUNT(*) FROM accounts WHERE activity=? AND state='已使用'", (activity,)).fetchone()[0]
+            self.stats.set(self.stats.get() + f"\n本活动累计已使用账号：{cumulative}（包含此前导入的其他表格）")
             self.save_settings()
         except Exception as error:
             self.accounts = []
@@ -201,6 +219,9 @@ class App:
         if not messagebox.askyesno("启动抽奖", f"将为 {count} 个账号执行周年完整抽奖流程，可能消耗每号最多15金豆。\n继续启动 GitHub 任务？"):
             return
         source, repo, activity = self.source.get(), self.repo.get().strip(), self.activity.get().strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", activity):
+            messagebox.showerror("活动码错误", "请先读取当前活动或填写有效活动码")
+            return
         def work():
             store = Store(self.path)
             try:
@@ -232,7 +253,8 @@ class App:
                 try:
                     text = controller.sync(batch)
                     failures = 0
-                    self.events.put(("status", batch[:8] + "：" + text))
+                    run_ids = [r[0] for r in controller.store.db.execute("SELECT run FROM runs WHERE batch=? AND run IS NOT NULL", (batch,))]
+                    self.events.put(("status", batch[:8] + "：" + text + ("；GitHub运行 " + ", ".join(run_ids) if run_ids else "")))
                     self.events.put(("refresh", None))
                     row = controller.store.db.execute("SELECT done FROM batches WHERE id=?", (batch,)).fetchone()
                     if row[0]:
@@ -309,6 +331,7 @@ class App:
 def export_batch(store, batch, directory, send=True):
     from report import build_telegram_summary, send_telegram_document, send_telegram_message, write_xlsx
     from openpyxl import load_workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
     directory.mkdir(parents=True, exist_ok=True)
     info = store.db.execute("SELECT * FROM batches WHERE id=?", (batch,)).fetchone()
     rows = []
@@ -331,6 +354,10 @@ def export_batch(store, batch, directory, send=True):
     sheet.append(["客编", "使用状态", "更新时间", "记录来源"])
     for values in ledger:
         sheet.append(values)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="305496")
+        cell.alignment = Alignment(horizontal="center")
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     for column, width in (("A", 22), ("B", 18), ("C", 30), ("D", 18)):

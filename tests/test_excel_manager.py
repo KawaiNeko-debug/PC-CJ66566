@@ -11,6 +11,7 @@ from openpyxl import Workbook, load_workbook
 
 from excel_manager.accounts import Account, read_accounts
 from excel_manager.controller import Controller
+from excel_manager.github import GitHub
 from excel_manager.gui import export_batch
 from excel_manager.protocol import binding, public, seal, signed, unseal, validate_ticket, verify
 from excel_manager.storage import Store, protect
@@ -158,6 +159,32 @@ class CryptoTests(unittest.TestCase):
 
 
 class WorkerTests(WorkspaceTest):
+    def test_mutation_observer_precedes_network_and_timeout_stays_pending(self):
+        import requests
+        import lottery
+        events = []
+        with patch.dict(os.environ, {"LOTTERY_MODE": "campaign"}), \
+             patch.object(lottery, "EXECUTION_OBSERVER", lambda stage, data: events.append(stage)):
+            client = lottery.CampaignClient(None, lottery.SSOData("A001", "", "", ""), {})
+            def failed(*args):
+                self.assertEqual(events, ["mutation_pending"])
+                raise requests.Timeout()
+            with patch.object(client, "_request_page", side_effect=failed):
+                with self.assertRaises(requests.Timeout):
+                    client.request("POST", lottery.TURN_PATH, {})
+            self.assertEqual(events, ["mutation_pending"])
+
+    def test_exchange_unknown_and_wrong_activity_stop_retrying(self):
+        payload = {"slot": 1, "customer": "A001", "activity": "LAJH1"}
+        progress = Progress(payload)
+        with self.assertRaises(ValueError):
+            progress.handle("configuration", {"activity_code": "OTHER"})
+        progress.handle("mutation_pending", {"operation": "exchange"})
+        with self.assertRaises(ValueError):
+            progress.handle("mutation_response", {"operation": "exchange", "payload": {"message": "ambiguous"}})
+        self.assertTrue(progress.snapshot()["uncertain"])
+        self.assertFalse(progress.snapshot()["retryable"])
+
     def test_confirmed_mutations_and_unknown_request(self):
         payload = {"slot": 1, "customer": "A001", "password": "fiction.pass.", "activity": "LAJH1"}
         progress = Progress(payload)
@@ -206,8 +233,32 @@ class WorkerTests(WorkspaceTest):
             self.assertNotIn("fiction.pass", path.read_text(encoding="utf-8"))
         self.assertEqual(json.loads((output / "status.json").read_text(encoding="utf-8"))["slot"], 1)
 
+    def test_runner_without_input_saves_retryable_encrypted_result(self):
+        key = x25519.X25519PrivateKey.generate()
+        with patch.dict(os.environ, {"BATCH_ID": "a"*32, "GITHUB_RUN_ID": "123", "GITHUB_SHA": "b"*40,
+                                    "SLOT": "1", "ATTEMPT": "1", "RESULT_PUBLIC_KEY": public(key),
+                                    "ACTIVITY_CODE": "LAJH1", "DEPENDENCIES_OUTCOME": "failure"}):
+            output = self.root / "exchange"
+            path = self.root / "key.json"
+            prepare(output, path)
+            ticket = json.loads((output / "ticket.json").read_text(encoding="utf-8"))
+            with patch("excel_manager.worker.github_input", side_effect=TimeoutError):
+                execute(output, path, simulation=True)
+        value = json.loads((output / "result.enc.json").read_text(encoding="utf-8"))
+        result = unseal(key, verify(value, ticket["verification_key"]), ticket["context"])
+        self.assertTrue(result["retryable"])
+        self.assertFalse(result["uncertain"])
+
 
 class ControllerTests(WorkspaceTest):
+    def test_dispatch_pins_batch_tag_instead_of_moving_default_branch(self):
+        github = GitHub("example/repository")
+        with patch.object(github, "api") as api:
+            github.dispatch("b" * 32, 1, 1, "main", "public", "LAJH1", True)
+        payload = api.call_args.args[2]
+        self.assertEqual(payload["ref"], "transport-" + "b" * 32)
+        self.assertNotIn("password", json.dumps(payload))
+
     def test_sync_round_trip_and_resume_do_not_send_completed_account_again(self):
         source = self.book([["A001", "fiction.pass.", "签到成功"]])
         controller = Controller(self.store, protect_key=lambda data, **kwargs: data)
