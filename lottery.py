@@ -560,7 +560,11 @@ def goto_with_retry(page: Page, url: str, label: str) -> None:
         try:
             log(f"{label}，加载尝试 {attempt}/{attempts}")
             page.goto(url, wait_until="domcontentloaded", timeout=timeouts["navigation"])
-            wait_for_network_idle(page, timeouts["networkidle"], label)
+            # Analytics/long polling must not delay an already usable form for 90 seconds.
+            if env_bool("COMPONENT_READY_NAVIGATION"):
+                log(f"{label} DOM 已加载，继续按组件就绪等待")
+            else:
+                wait_for_network_idle(page, timeouts["networkidle"], label)
             random_delay(
                 env_float("PAGE_SETTLE_DELAY_MIN", 3.0 if env_bool("GITHUB_ACTIONS") else 1.5),
                 env_float("PAGE_SETTLE_DELAY_MAX", 7.0 if env_bool("GITHUB_ACTIONS") else 3.0),
@@ -740,7 +744,7 @@ def solve_slider(page: Page, max_attempts: int = 8) -> None:
         if _drag_slider_with_mouse(page, slider, wrapper) and _wait_for_slider_result(
             slider, result_timeout_ms
         ):
-            log(f"滑块第 {attempt} 次验证通过")
+            log(f"滑块第 {attempt} 次挑战已收起，等待登录会话确认")
             return
         if attempt < max_attempts:
             random_delay(retry_delay_min, retry_delay_max, "等待滑块挑战刷新")
@@ -748,7 +752,7 @@ def solve_slider(page: Page, max_attempts: int = 8) -> None:
     if final_grace_seconds > 0:
         log(f"最后一次拖动已完成，额外等待 {final_grace_seconds:.0f}s 确认验证结果")
         if _wait_for_slider_result(slider, int(final_grace_seconds * 1000)):
-            log("滑块在最终宽限期内验证通过")
+            log("滑块在最终宽限期内收起，等待登录会话确认")
             return
     raise LotteryError("滑块验证未通过")
 
@@ -770,6 +774,30 @@ def solve_login_slider(page: Page) -> None:
                 "等待登录滑块挑战刷新",
             )
     raise LotteryError("滑块验证未通过")
+
+
+class LoginSessionWatchdog:
+    """A disappearing captcha is not an authenticated session. Bound the restart loop."""
+
+    def __init__(self):
+        self.rounds = 0
+        self.pending_since = None
+
+    def check(self):
+        grace = max(10, env_float("LOGIN_SESSION_GRACE_SECONDS", 45))
+        if self.pending_since is not None and time.monotonic() - self.pending_since >= grace:
+            raise LotteryError("登录挑战已结束但服务端会话未建立，转交新 Runner")
+
+    def challenge(self, page):
+        limit = min(2, max(1, env_int("LOGIN_CHALLENGE_ROUNDS", 2)))
+        if self.rounds >= limit:
+            raise LotteryError("登录挑战反复重置，已达到本机两轮上限，转交新 Runner")
+        self.rounds += 1
+        log(f"登录挑战第 {self.rounds}/{limit} 轮，等待服务端确认")
+        solve_login_slider(page)
+        # The second challenge does not reset the session wait budget.
+        if self.pending_since is None:
+            self.pending_since = time.monotonic()
 
 
 def current_login_cookies(context: BrowserContext) -> dict[str, str]:
@@ -862,13 +890,15 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
     slider_attempts = 0
     next_log = time.time() + 15
     poll_interval = max(0.5, env_float("LOGIN_POLL_INTERVAL_SECONDS", 1.0))
+    watchdog = LoginSessionWatchdog()
     while time.time() < deadline:
-        if detect_password_error(page):
-            raise LotteryError("账号或密码错误")
         cookies = current_login_cookies(context)
         if cookies.get("tgc") and cookies.get(PROD_CAS_COOKIE):
             log("Passport 登录成功，已取得 SSO Cookie")
             return cookies
+        if detect_password_error(page):
+            raise LotteryError("账号或密码错误")
+        watchdog.check()
 
         slider = page.locator("#aliyunCaptcha-sliding-slider")
         try:
@@ -877,7 +907,7 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
             slider_visible = False
         if slider_visible:
             slider_attempts += 1
-            solve_login_slider(page)
+            watchdog.challenge(page)
             next_log = time.time() + 15
             continue
 
@@ -964,11 +994,13 @@ def login_mobile(page: Page, account: str, password: str) -> str:
         timeout = max(60, env_int("LOGIN_TIMEOUT_SECONDS", 240 if env_bool("GITHUB_ACTIONS") else 180))
         deadline = time.time() + timeout
         next_log = time.time() + 15
+        watchdog = LoginSessionWatchdog()
         while time.time() < deadline:
             if detect_password_error(page):
                 raise LotteryError("账号或密码错误")
             if _slider_is_visible(page.locator("#aliyunCaptcha-sliding-slider")):
-                solve_login_slider(page)
+                watchdog.check()
+                watchdog.challenge(page)
                 continue
             on_mobile = urlsplit(page.url).hostname == urlsplit(mobile_origin).hostname
             if on_mobile:
@@ -986,6 +1018,7 @@ def login_mobile(page: Page, account: str, password: str) -> str:
                         raise LotteryError("移动端登录返回的客编不一致")
                     log("移动端直接登录成功，已取得移动 API token")
                     return token_holder["value"]
+            watchdog.check()
             if time.time() >= next_log:
                 log(f"等待移动端登录完成，最多再等待 {max(0, int(deadline - time.time()))}s")
                 next_log = time.time() + 15

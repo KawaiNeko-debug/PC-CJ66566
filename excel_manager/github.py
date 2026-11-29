@@ -5,7 +5,9 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -14,6 +16,7 @@ class GitHub:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
             raise ValueError("仓库格式应为 owner/repository")
         self.repository = repository
+        self._archives = {}
 
     def command(self, arguments, data=None, binary=False):
         try:
@@ -105,7 +108,12 @@ class GitHub:
     def artifact(self, artifact, filename):
         if artifact.get("expired") or artifact.get("size_in_bytes", 0) > 5_000_000:
             raise ValueError("运行附件已过期或超过大小限制")
-        data = self.command(["api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip"], binary=True)
+        data = self._archives.get(artifact["id"])
+        if data is None:
+            data = self.command(["api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip", "--allow-escape-sequences"], binary=True)
+            if len(self._archives) >= 512:
+                self._archives.pop(next(iter(self._archives)))
+            self._archives[artifact["id"]] = data
         if len(data) > 5_000_000:
             raise ValueError("运行附件过大")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -113,6 +121,31 @@ class GitHub:
             if info.file_size > 2_000_000:
                 raise ValueError("消息过大")
             return json.loads(archive.read(filename))
+
+    def prefetch_artifacts(self, artifacts, heartbeat=None):
+        """Download ciphertext/public tickets in parallel; SQLite stays on its owner thread."""
+        pending = {a["id"]: a for a in artifacts if a["id"] not in self._archives}
+        def download(artifact):
+            if artifact.get("expired") or artifact.get("size_in_bytes", 0) > 5_000_000:
+                raise ValueError("运行附件已过期或超过大小限制")
+            data = self.command(["api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip", "--allow-escape-sequences"], binary=True)
+            if len(data) > 5_000_000:
+                raise ValueError("运行附件过大")
+            return data
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {pool.submit(download, a): key for key, a in pending.items()}
+            next_heartbeat = time.monotonic() + 30
+            for future in as_completed(futures):
+                if heartbeat is not None and time.monotonic() >= next_heartbeat:
+                    heartbeat()
+                    next_heartbeat = time.monotonic() + 30
+                try:
+                    data = future.result()
+                except Exception:
+                    continue  # The slot handler will retry this download, without blocking other slots.
+                if len(self._archives) >= 512:
+                    self._archives.pop(next(iter(self._archives)))
+                self._archives[futures[future]] = data
 
     def upload_input(self, batch, name, envelope):
         with tempfile.TemporaryDirectory(prefix="encrypted-input-") as directory:

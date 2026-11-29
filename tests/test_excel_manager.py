@@ -274,6 +274,35 @@ class WorkerTests(WorkspaceTest):
 
 
 class ControllerTests(WorkspaceTest):
+    def test_bad_slot_attachment_does_not_prevent_other_slot_delivery(self):
+        source = self.book([["A001", "fiction.pass.", "签到成功"], ["A002", "fiction.pass.", "签到成功"]])
+        controller = Controller(self.store, protect_key=lambda data, **kwargs: data)
+        with patch("excel_manager.controller.GitHub") as factory:
+            github = factory.return_value
+            github.preflight.return_value = ("main", "a" * 40)
+            github.discover.return_value = {"id": 123}
+            batch = controller.create(source, 2, "example/repository", "LAJH1")
+            github.run.return_value = {"head_sha": "a" * 40, "event": "workflow_dispatch", "status": "in_progress"}
+            tickets = {}
+            for slot in (1, 2):
+                key = x25519.X25519PrivateKey.generate()
+                tickets[f"ticket-{slot}-1"] = {
+                    "context": binding(batch, 123, "a" * 40, slot, 1),
+                    "expires_at": __import__('time').time() + 600,
+                    "encryption_key": public(key), "verification_key": public(ed25519.Ed25519PrivateKey.generate()),
+                }
+            github.artifacts.return_value = [{"name": name} for name in tickets]
+            def artifact(item, filename):
+                if item["name"] == "ticket-1-1":
+                    raise RuntimeError("download temporarily failed")
+                return tickets[item["name"]]
+            github.artifact.side_effect = artifact
+            status = controller.sync(batch)
+            self.assertIn("1 个槽位", status)
+            github.upload_input.assert_called_once()
+            self.assertEqual(github.upload_input.call_args.args[1], "in-123-2-1.json")
+            self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM messages WHERE sent=1").fetchone()[0], 1)
+
     def test_dispatch_pins_batch_tag_instead_of_moving_default_branch(self):
         github = GitHub("example/repository")
         with patch.object(github, "api") as api:

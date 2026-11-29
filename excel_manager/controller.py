@@ -18,6 +18,7 @@ class Controller:
         self.store = store
         self.protect = protect_key
         self.owner = uuid.uuid4().hex
+        self._githubs = {}
         self.store.db.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
                 batch TEXT, offset INTEGER, count INTEGER, branch TEXT, run TEXT,
@@ -64,7 +65,9 @@ class Controller:
         info = db.execute("SELECT * FROM batches WHERE id=?", (batch,)).fetchone()
         if info["done"]:
             return "批次已完成"
-        github = GitHub(info["repo"])
+        if info["repo"] not in self._githubs:
+            self._githubs[info["repo"]] = GitHub(info["repo"])
+        github = self._githubs[info["repo"]]
         github.ensure_release(batch, info["sha"])
         private_key = x25519.X25519PrivateKey.from_private_bytes(self.protect(info["key"], decrypt=True))
         try:
@@ -88,6 +91,7 @@ class Controller:
                            (str(existing["id"]), batch, run["offset"], run["offset"] + run["count"]))
                 db.commit()
         runs = db.execute("SELECT * FROM runs WHERE batch=?", (batch,)).fetchall()
+        sync_errors = 0
         for run in runs:
             if not run["run"]:
                 continue
@@ -96,74 +100,98 @@ class Controller:
                 raise ValueError("GitHub 运行提交或触发方式不匹配")
             artifacts = github.artifacts(run["run"])
             named = {a["name"]: a for a in artifacts}
+            pending_artifacts = []
+            for artifact in artifacts:
+                parts = artifact["name"].split("-")
+                if len(parts) != 3 or parts[0] not in {"ticket", "result"}:
+                    continue
+                if not parts[1].isdigit() or not parts[2].isdigit():
+                    continue
+                message = db.execute("SELECT applied FROM messages WHERE batch=? AND slot=? AND attempt=?",
+                                     (batch, int(parts[1]), int(parts[2]))).fetchone()
+                if not message or (parts[0] == "result" and not message["applied"]):
+                    pending_artifacts.append(artifact)
+            self.lease(batch)
+            github.prefetch_artifacts(pending_artifacts, heartbeat=lambda: self.lease(batch))
+            self.lease(batch)
+            slot_errors = 0
             for slot in db.execute("SELECT * FROM slots WHERE batch=? AND run=?", (batch, run["run"])).fetchall():
                 for attempt in range(1, 5):
-                    self.lease(batch)
-                    expected = binding(batch, run["run"], info["sha"], slot["slot"], attempt)
-                    message = db.execute("SELECT * FROM messages WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt)).fetchone()
-                    ticket_artifact = named.get(f"ticket-{slot['slot']}-{attempt}")
-                    if not message and ticket_artifact:
-                        ticket = github.artifact(ticket_artifact, "ticket.json")
-                        # Expired tickets may still verify completed results, but must never receive new credentials.
-                        if ticket.get("context") != expected:
-                            raise ValueError("公钥附件绑定不匹配")
-                        db.execute("INSERT INTO messages(batch,slot,attempt,run,ticket) VALUES(?,?,?,?,?)",
-                                   (batch, slot["slot"], attempt, run["run"], json.dumps(ticket)))
-                        db.commit()
+                    try:
+                        self.lease(batch)
+                        expected = binding(batch, run["run"], info["sha"], slot["slot"], attempt)
                         message = db.execute("SELECT * FROM messages WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt)).fetchone()
-                    result_artifact = named.get(f"result-{slot['slot']}-{attempt}")
-                    if not message and result_artifact:
-                        status = github.artifact(result_artifact, "status.json")
-                        if status.get("stage") == "未启动执行" and status.get("retryable") and not ticket_artifact:
-                            self.store.apply(batch, slot["slot"], attempt, {
-                                "success": False, "status": "failed", "uncertain": False,
-                                "activity_code": info["activity"], "stage": "未启动执行",
-                                "detail": "Runner 安装依赖或初始化失败，未收到凭据",
-                            })
-                            db.execute("INSERT INTO messages(batch,slot,attempt,run,ticket,applied) VALUES(?,?,?,?,?,1)",
-                                       (batch, slot["slot"], attempt, run["run"], "{}"))
+                        ticket_artifact = named.get(f"ticket-{slot['slot']}-{attempt}")
+                        if not message and ticket_artifact:
+                            ticket = github.artifact(ticket_artifact, "ticket.json")
+                            # Expired tickets may still verify completed results, but must never receive new credentials.
+                            if ticket.get("context") != expected:
+                                raise ValueError("公钥附件绑定不匹配")
+                            db.execute("INSERT INTO messages(batch,slot,attempt,run,ticket) VALUES(?,?,?,?,?)",
+                                       (batch, slot["slot"], attempt, run["run"], json.dumps(ticket)))
                             db.commit()
-                        continue
-                    if message and result_artifact and not message["applied"]:
-                        ticket = json.loads(message["ticket"])
-                        envelope = verify(github.artifact(result_artifact, "result.enc.json"), ticket["verification_key"])
-                        result = unseal(private_key, envelope, expected)
-                        if result.get("customer_code") not in (None, slot["customer"]):
-                            raise ValueError("加密结果中的账号不匹配")
-                        result["account_index"] = slot["slot"]
-                        result["attempt_number"] = attempt
-                        result["simulation"] = simulation
-                        self.store.apply(batch, slot["slot"], attempt, result)
-                        db.execute("UPDATE messages SET applied=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
-                        db.commit()
-                    elif message and message["sent"] != 1 and remote["status"] != "completed" and not result_artifact:
-                        ticket = json.loads(message["ticket"])
-                        try:
-                            validate_ticket(ticket, expected)
-                        except ValueError:
+                            message = db.execute("SELECT * FROM messages WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt)).fetchone()
+                        result_artifact = named.get(f"result-{slot['slot']}-{attempt}")
+                        if not message and result_artifact:
+                            status = github.artifact(result_artifact, "status.json")
+                            if status.get("stage") == "未启动执行" and status.get("retryable") and not ticket_artifact:
+                                self.store.apply(batch, slot["slot"], attempt, {
+                                    "success": False, "status": "failed", "uncertain": False,
+                                    "activity_code": info["activity"], "stage": "未启动执行",
+                                    "detail": "Runner 安装依赖或初始化失败，未收到凭据",
+                                })
+                                db.execute("INSERT INTO messages(batch,slot,attempt,run,ticket,applied) VALUES(?,?,?,?,?,1)",
+                                           (batch, slot["slot"], attempt, run["run"], "{}"))
+                                db.commit()
                             continue
-                        current = db.execute("SELECT * FROM slots WHERE batch=? AND slot=?", (batch, slot["slot"])).fetchone()
-                        previous = json.loads(current["result"] or "{}")
-                        if previous.get("uncertain") or previous.get("success"):
-                            continue
-                        # A later attempt requires authenticated results from EVERY earlier worker.
-                        applied = db.execute("SELECT COUNT(*) FROM messages WHERE batch=? AND slot=? AND attempt<? AND applied=1", (batch, slot["slot"], attempt)).fetchone()[0]
-                        if applied != attempt - 1:
-                            continue
-                        account = source.get(slot["customer"])
-                        if not account or not account.eligible:
-                            continue
-                        payload = {"slot": slot["slot"], "customer": account.customer, "password": account.password,
-                                   "activity": info["activity"], "previous": previous}
-                        # Mark delivery conservatively before upload: network loss may hide a successful send.
-                        db.execute("UPDATE slots SET delivered=1 WHERE batch=? AND slot=?", (batch, slot["slot"]))
-                        db.execute("UPDATE messages SET sent=2 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
-                        db.commit()
-                        github.upload_input(batch, f"in-{run['run']}-{slot['slot']}-{attempt}.json", seal(ticket["encryption_key"], payload, expected))
-                        db.execute("UPDATE messages SET sent=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
-                        db.execute("UPDATE accounts SET state='执行中',updated=? WHERE activity=? AND customer=? AND state!='已使用'",
-                                   (now(), info["activity"], account.customer))
-                        db.commit()
+                        if message and result_artifact and not message["applied"]:
+                            ticket = json.loads(message["ticket"])
+                            envelope = verify(github.artifact(result_artifact, "result.enc.json"), ticket["verification_key"])
+                            result = unseal(private_key, envelope, expected)
+                            if result.get("customer_code") not in (None, slot["customer"]):
+                                raise ValueError("加密结果中的账号不匹配")
+                            result["account_index"] = slot["slot"]
+                            result["attempt_number"] = attempt
+                            result["simulation"] = simulation
+                            self.store.apply(batch, slot["slot"], attempt, result)
+                            db.execute("UPDATE messages SET applied=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
+                            db.commit()
+                        elif message and message["sent"] != 1 and remote["status"] != "completed" and not result_artifact:
+                            ticket = json.loads(message["ticket"])
+                            try:
+                                validate_ticket(ticket, expected)
+                            except ValueError:
+                                continue
+                            current = db.execute("SELECT * FROM slots WHERE batch=? AND slot=?", (batch, slot["slot"])).fetchone()
+                            previous = json.loads(current["result"] or "{}")
+                            if previous.get("uncertain") or previous.get("success"):
+                                continue
+                            # A later attempt requires authenticated results from EVERY earlier worker.
+                            applied = db.execute("SELECT COUNT(*) FROM messages WHERE batch=? AND slot=? AND attempt<? AND applied=1", (batch, slot["slot"], attempt)).fetchone()[0]
+                            if applied != attempt - 1:
+                                continue
+                            account = source.get(slot["customer"])
+                            if not account or not account.eligible:
+                                continue
+                            payload = {"slot": slot["slot"], "customer": account.customer, "password": account.password,
+                                       "activity": info["activity"], "previous": previous}
+                            # Mark delivery conservatively before upload: network loss may hide a successful send.
+                            db.execute("UPDATE slots SET delivered=1 WHERE batch=? AND slot=?", (batch, slot["slot"]))
+                            db.execute("UPDATE messages SET sent=2 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
+                            db.commit()
+                            github.upload_input(batch, f"in-{run['run']}-{slot['slot']}-{attempt}.json", seal(ticket["encryption_key"], payload, expected))
+                            db.execute("UPDATE messages SET sent=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
+                            db.execute("UPDATE accounts SET state='执行中',updated=? WHERE activity=? AND customer=? AND state!='已使用'",
+                                       (now(), info["activity"], account.customer))
+                            db.commit()
+                    except Exception:
+                        slot_errors += 1
+                        # Bad/missing attachment for one worker must not starve every later worker.
+                        # Never acknowledge an unverifiable result or send this slot's next credential.
+                        break
+            if slot_errors:
+                sync_errors += slot_errors
+                continue
             if remote["status"] == "completed":
                 # Unreturned later attempts must not fall back to a previous safe failure.
                 for artifact in artifacts:
@@ -179,13 +207,16 @@ class Controller:
                         })
                 db.execute("UPDATE runs SET complete=1 WHERE batch=? AND offset=?", (batch, run["offset"]))
                 db.commit()
+        if sync_errors:
+            return f"同步部分完成：{sync_errors} 个槽位附件暂不可用/验证未通过，其余账号继续；稍后自动重试收取"
         remaining = db.execute("SELECT COUNT(*) FROM runs WHERE batch=? AND complete=0", (batch,)).fetchone()[0]
         if not remaining:
             self.store.finish(batch)
             return "批次已完成，可导出报告"
         if not source:
             return "源表暂不可读取：可继续收取结果，恢复原路径后继续发送账号"
-        return "同步中（账号表需保持可读取；任务结束前请保持程序运行）"
+        counts = db.execute("SELECT COUNT(*) total,SUM(sent=1) delivered,SUM(applied=1) received FROM messages WHERE batch=?", (batch,)).fetchone()
+        return f"同步中：已发现 {counts['total']} 个轮次，已传递 {counts['delivered'] or 0}，已收回 {counts['received'] or 0}；请保持本机在线"
 
     def cleanup(self, batch):
         info = self.store.db.execute("SELECT * FROM batches WHERE id=?", (batch,)).fetchone()

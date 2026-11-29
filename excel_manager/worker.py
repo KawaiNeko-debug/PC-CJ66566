@@ -43,6 +43,7 @@ def github_input(context, deadline, max_bytes=1_000_000):
     repository = os.environ["GITHUB_REPOSITORY"]
     tag = "transport-" + context["batch"]
     headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+    next_log = time.monotonic() + 30
     while time.monotonic() < deadline:
         try:
             response = requests.get(f"https://api.github.com/repos/{repository}/releases/tags/{tag}", headers=headers, timeout=20)
@@ -57,6 +58,9 @@ def github_input(context, deadline, max_bytes=1_000_000):
                     return download.json()
         except (requests.RequestException, ValueError, KeyError):
             pass
+        if time.monotonic() >= next_log:
+            runner_log(context, f"仍在等待本机传递数据，剩余约 {max(0, int(deadline - time.monotonic()))} 秒；尚未启动浏览器")
+            next_log = time.monotonic() + 30
         time.sleep(5)
     raise TimeoutError("等待本机加密数据超时")
 
@@ -198,9 +202,15 @@ def execute(directory, key_path, simulation=False, seconds=300):
     default = {"success": False, "status": "failed", "retryable": True, "uncertain": False,
                "stage": "等待本机超时", "detail": "本机未传递数据", "draw_count": 0, "prizes": []}
     persist(directory, context, recipient, signer, default)
-    runner_log(context, "等待本机传递账号，最长 600 秒；账号执行另限时 300 秒")
+    wait_seconds = min(600, max(30, int(os.environ.get("CREDENTIAL_WAIT_SECONDS", "180"))))
+    runner_log(context, f"等待本机传递账号，最长 {wait_seconds} 秒；账号执行另限时 300 秒")
     try:
-        payload = unseal(decryptor, github_input(context, time.monotonic() + 600), context)
+        if os.environ.get("DEPENDENCIES_OUTCOME") != "success":
+            default.update(stage="安装依赖失败或超时", detail="安装依赖失败或超时，未接收账号")
+            persist(directory, context, recipient, signer, default)
+            runner_log(context, "安装依赖失败或超时，直接结束本轮，不再等待账号")
+            return
+        payload = unseal(decryptor, github_input(context, time.monotonic() + wait_seconds), context)
         if payload.get("slot") != context["slot"] or payload.get("activity") != os.environ["ACTIVITY_CODE"]:
             raise ValueError("数据绑定错误")
         if not isinstance(payload.get("customer"), str) or not isinstance(payload.get("password"), str):
@@ -221,8 +231,13 @@ def execute(directory, key_path, simulation=False, seconds=300):
         process.start()
         child.close()
         deadline = time.monotonic() + seconds
+        started = time.monotonic()
+        next_log = started + 15
         persist(directory, context, recipient, signer, progress.snapshot())
         while time.monotonic() < deadline and (process.is_alive() or parent.poll()):
+            if time.monotonic() >= next_log:
+                runner_log(context, f"执行进度：{progress.stage}；耗时 {int(time.monotonic() - started)} 秒；剩余 {max(0, int(deadline - time.monotonic()))} 秒")
+                next_log = time.monotonic() + 15
             if parent.poll(0.2):
                 try:
                     stage, data = parent.recv()

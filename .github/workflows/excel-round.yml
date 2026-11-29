@@ -75,6 +75,15 @@ jobs:
       SIMULATION: ${{ inputs.simulation }}
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
       HEADLESS: 'true'
+      COMPONENT_READY_NAVIGATION: 'true'
+      PAGE_NAVIGATION_TIMEOUT_MS: '60000'
+      PAGE_COMPONENT_TIMEOUT_MS: '45000'
+      LOGIN_TIMEOUT_SECONDS: '120'
+      LOGIN_SESSION_GRACE_SECONDS: '45'
+      LOGIN_CHALLENGE_ROUNDS: '2'
+      SLIDER_MAX_ATTEMPTS: '3'
+      SLIDER_LOGIN_RETRIES: '1'
+      CREDENTIAL_WAIT_SECONDS: '180'
       GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
@@ -102,7 +111,7 @@ jobs:
       - name: 临时解密并执行账号
         id: execute
         if: always() && steps.ticket.outcome == 'success'
-        timeout-minutes: 17
+        timeout-minutes: 9
         env:
           GH_TOKEN: ${{ github.token }}
           DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
