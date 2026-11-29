@@ -25,6 +25,10 @@ on:
         required: true
         default: LAJH1
         type: string
+      bulk_upload:
+        description: 一次性提交模式（不依赖客户端逐轮传递）
+        type: boolean
+        default: false
       simulation:
         description: 虚构账号传输验证（不登录、不兑换、不抽奖）
         type: boolean
@@ -64,10 +68,12 @@ jobs:
       account_count: ${{ inputs.account_count }}
       result_public_key: ${{ inputs.result_public_key }}
       activity_code: ${{ inputs.activity_code }}
+      bulk_upload: ${{ inputs.bulk_upload }}
       simulation: ${{ inputs.simulation }}
       attempt: 1
     secrets:
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+      BATCH_TRANSPORT_KEY: ${{ secrets[format('BATCH_TRANSPORT_{0}', inputs.batch_id)] }}
 
   round2:
     needs: [round1]
@@ -79,10 +85,12 @@ jobs:
       account_count: ${{ inputs.account_count }}
       result_public_key: ${{ inputs.result_public_key }}
       activity_code: ${{ inputs.activity_code }}
+      bulk_upload: ${{ inputs.bulk_upload }}
       simulation: ${{ inputs.simulation }}
       attempt: 2
     secrets:
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+      BATCH_TRANSPORT_KEY: ${{ secrets[format('BATCH_TRANSPORT_{0}', inputs.batch_id)] }}
 
   round3:
     needs: [round2]
@@ -94,10 +102,12 @@ jobs:
       account_count: ${{ inputs.account_count }}
       result_public_key: ${{ inputs.result_public_key }}
       activity_code: ${{ inputs.activity_code }}
+      bulk_upload: ${{ inputs.bulk_upload }}
       simulation: ${{ inputs.simulation }}
       attempt: 3
     secrets:
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+      BATCH_TRANSPORT_KEY: ${{ secrets[format('BATCH_TRANSPORT_{0}', inputs.batch_id)] }}
 
   round4:
     needs: [round3]
@@ -109,10 +119,12 @@ jobs:
       account_count: ${{ inputs.account_count }}
       result_public_key: ${{ inputs.result_public_key }}
       activity_code: ${{ inputs.activity_code }}
+      bulk_upload: ${{ inputs.bulk_upload }}
       simulation: ${{ inputs.simulation }}
       attempt: 4
     secrets:
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
+      BATCH_TRANSPORT_KEY: ${{ secrets[format('BATCH_TRANSPORT_{0}', inputs.batch_id)] }}
 
   check:
     needs: [validate, round1, round2, round3, round4]
@@ -142,3 +154,40 @@ jobs:
           failed = sum(not latest.get(slot, {}).get("success") for slot in range(first, first+count))
           print(f"最终失败或待确认槽位数：{failed}/{count}")
           raise SystemExit(1 if failed else 0)
+
+  report:
+    needs: [validate, round1, round2, round3, round4, check]
+    if: always() && !cancelled() && needs.validate.result == 'success' && inputs.bulk_upload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: returned
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ticket-*
+          path: returned
+      - name: 安装报告依赖
+        run: python -m pip install cryptography==46.0.3 requests==2.32.4 openpyxl==3.1.5
+      - name: 自动汇总并推送TG（无需客户端在线）
+        env:
+          SIMULATION: ${{ inputs.simulation }}
+          BATCH_ID: ${{ inputs.batch_id }}
+          SLOT_START: ${{ inputs.slot_start }}
+          ACCOUNT_COUNT: ${{ inputs.account_count }}
+          BATCH_TRANSPORT_KEY: ${{ secrets[format('BATCH_TRANSPORT_{0}', inputs.batch_id)] }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TG_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.TG_CHAT_ID }}
+        run: python -m excel_manager.bulk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bulk-notification-status
+          path: bulk-report/notification.json
+          retention-days: 7

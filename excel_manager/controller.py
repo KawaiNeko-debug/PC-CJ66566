@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import x25519
 
 from .accounts import read_accounts
 from .github import GitHub
-from .protocol import binding, private, public, seal, unseal, validate_ticket, verify
+from .protocol import binding, encoded, private, public, seal, unseal, validate_ticket, verify
 from .storage import now, protect
 
 
@@ -28,9 +28,11 @@ class Controller:
                 batch TEXT, slot INTEGER, attempt INTEGER, run TEXT, ticket TEXT,
                 sent INTEGER DEFAULT 0, applied INTEGER DEFAULT 0,
                 PRIMARY KEY(batch,slot,attempt));
+            CREATE TABLE IF NOT EXISTS bulk_inputs (
+                batch TEXT PRIMARY KEY, envelope TEXT, uploaded INTEGER DEFAULT 0);
         """)
 
-    def create(self, source, count, repository, activity, simulation=False):
+    def create(self, source, count, repository, activity, simulation=False, bulk=True):
         accounts = read_accounts(source)
         github = GitHub(repository)
         branch, sha = github.preflight()
@@ -43,6 +45,14 @@ class Controller:
                 self.store.db.execute("INSERT INTO runs(batch,offset,count,branch) VALUES(?,?,?,?)",
                                       (batch, offset, min(200, count - offset + 1), branch))
             self.store.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("simulation:" + batch, str(simulation)))
+            if bulk:
+                from .bulk import bulk_context
+                accounts_by_id = {a.customer: a for a in accounts}
+                payload = {str(row["slot"]): {"slot": row["slot"], "customer": row["customer"],
+                           "password": accounts_by_id[row["customer"]].password, "activity": activity}
+                           for row in self.store.db.execute("SELECT slot,customer FROM slots WHERE batch=?", (batch,))}
+                envelope = seal(public(key), {"accounts": payload}, bulk_context(batch, sha))
+                self.store.db.execute("INSERT INTO bulk_inputs(batch,envelope) VALUES(?,?)", (batch, json.dumps(envelope)))
         return batch
 
     def lease(self, batch):
@@ -70,8 +80,14 @@ class Controller:
         github = self._githubs[info["repo"]]
         github.ensure_release(batch, info["sha"])
         private_key = x25519.X25519PrivateKey.from_private_bytes(self.protect(info["key"], decrypt=True))
+        bulk = db.execute("SELECT * FROM bulk_inputs WHERE batch=?", (batch,)).fetchone()
+        if bulk and not bulk["uploaded"]:
+            github.set_batch_key(batch, encoded(private(private_key)))
+            github.upload_input(batch, "batch-input.json", json.loads(bulk["envelope"]))
+            db.execute("UPDATE bulk_inputs SET uploaded=1 WHERE batch=?", (batch,))
+            db.commit()
         try:
-            source = {a.customer: a for a in read_accounts(info["source"])}
+            source = {} if bulk else {a.customer: a for a in read_accounts(info["source"])}
         except (OSError, ValueError):
             source = {}  # Returning results do not require access to the original passwords.
         simulation = db.execute("SELECT value FROM settings WHERE name=?", ("simulation:" + batch,)).fetchone()[0] == "True"
@@ -82,13 +98,15 @@ class Controller:
                 if not existing and not run["dispatch_started"]:
                     db.execute("UPDATE runs SET dispatch_started=? WHERE batch=? AND offset=?", (now(), batch, run["offset"]))
                     db.commit()
-                    github.dispatch(batch, run["offset"], run["count"], run["branch"], info["public_key"], info["activity"], simulation)
+                    github.dispatch(batch, run["offset"], run["count"], run["branch"], info["public_key"], info["activity"], simulation, bulk=bool(bulk))
                     continue
                 if not existing:
                     continue
                 db.execute("UPDATE runs SET run=? WHERE batch=? AND offset=?", (str(existing["id"]), batch, run["offset"]))
                 db.execute("UPDATE slots SET run=? WHERE batch=? AND slot>=? AND slot<?",
                            (str(existing["id"]), batch, run["offset"], run["offset"] + run["count"]))
+                if bulk:
+                    db.execute("UPDATE slots SET delivered=1 WHERE batch=? AND run=?", (batch, str(existing["id"])))
                 db.commit()
         runs = db.execute("SELECT * FROM runs WHERE batch=?", (batch,)).fetchall()
         sync_errors = 0
@@ -156,7 +174,7 @@ class Controller:
                             self.store.apply(batch, slot["slot"], attempt, result)
                             db.execute("UPDATE messages SET applied=1 WHERE batch=? AND slot=? AND attempt=?", (batch, slot["slot"], attempt))
                             db.commit()
-                        elif message and message["sent"] != 1 and remote["status"] != "completed" and not result_artifact:
+                        elif not bulk and message and message["sent"] != 1 and remote["status"] != "completed" and not result_artifact:
                             ticket = json.loads(message["ticket"])
                             try:
                                 validate_ticket(ticket, expected)
@@ -200,11 +218,17 @@ class Controller:
                     _, slot_number, attempt_number = artifact["name"].split("-")
                     message = db.execute("SELECT applied,sent FROM messages WHERE batch=? AND slot=? AND attempt=?",
                                          (batch, int(slot_number), int(attempt_number))).fetchone()
-                    if message and not message["applied"] and message["sent"]:
+                    if message and not message["applied"] and (message["sent"] or bulk):
                         self.store.apply(batch, int(slot_number), int(attempt_number), {
                             "success": False, "status": "failed", "uncertain": True,
                             "detail": "Runner 未返回可验证结果，需人工确认", "activity_code": info["activity"],
                         })
+                if bulk:
+                    receipt_artifact = named.get("bulk-notification-status")
+                    if receipt_artifact:
+                        receipt = github.artifact(receipt_artifact, "notification.json")
+                        if receipt.get("message_sent") and receipt.get("document_sent"):
+                            db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("bulk-notified:" + batch + ":" + run["run"], "true"))
                 db.execute("UPDATE runs SET complete=1 WHERE batch=? AND offset=?", (batch, run["offset"]))
                 db.commit()
         if sync_errors:
@@ -212,7 +236,16 @@ class Controller:
         remaining = db.execute("SELECT COUNT(*) FROM runs WHERE batch=? AND complete=0", (batch,)).fetchone()[0]
         if not remaining:
             self.store.finish(batch)
+            if bulk:
+                total = db.execute("SELECT COUNT(*) FROM runs WHERE batch=?", (batch,)).fetchone()[0]
+                notified = db.execute("SELECT COUNT(*) FROM settings WHERE name LIKE ? AND value='true'", ("bulk-notified:" + batch + ":%",)).fetchone()[0]
+                if notified == total:
+                    db.execute("UPDATE batches SET reported=1 WHERE id=?", (batch,))
+                    db.commit()
             return "批次已完成，可导出报告"
+        if bulk:
+            received = db.execute("SELECT COUNT(*) FROM messages WHERE batch=? AND applied=1", (batch,)).fetchone()[0]
+            return f"账号已一次性上传；GitHub 自行执行/重试并推送TG，本机已收回 {received} 个结果；可关闭本机后恢复同步"
         if not source:
             return "源表暂不可读取：可继续收取结果，恢复原路径后继续发送账号"
         counts = db.execute("SELECT COUNT(*) total,SUM(sent=1) delivered,SUM(applied=1) received FROM messages WHERE batch=?", (batch,)).fetchone()
@@ -227,5 +260,9 @@ class Controller:
         if self.store.db.execute("SELECT 1 FROM sqlite_master WHERE name='notification_runs'").fetchone():
             runs += [r[0] for r in self.store.db.execute("SELECT run FROM notification_runs WHERE batch=?", (batch,))]
         github.cleanup(batch, runs)
+        bulk = self.store.db.execute("SELECT 1 FROM bulk_inputs WHERE batch=?", (batch,)).fetchone()
+        if bulk and info["done"] != 2:
+            github.delete_batch_key(batch)
+            self.store.db.execute("DELETE FROM bulk_inputs WHERE batch=?", (batch,))
         self.store.db.execute("UPDATE batches SET done=2,key=? WHERE id=?", (b"", batch))
         self.store.db.commit()

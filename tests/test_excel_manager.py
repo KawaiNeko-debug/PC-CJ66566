@@ -281,7 +281,7 @@ class ControllerTests(WorkspaceTest):
             github = factory.return_value
             github.preflight.return_value = ("main", "a" * 40)
             github.discover.return_value = {"id": 123}
-            batch = controller.create(source, 2, "example/repository", "LAJH1")
+            batch = controller.create(source, 2, "example/repository", "LAJH1", bulk=False)
             github.run.return_value = {"head_sha": "a" * 40, "event": "workflow_dispatch", "status": "in_progress"}
             tickets = {}
             for slot in (1, 2):
@@ -318,7 +318,7 @@ class ControllerTests(WorkspaceTest):
             github = factory.return_value
             github.preflight.return_value = ("main", "a" * 40)
             github.discover.return_value = None
-            batch = controller.create(source, 1, "example/repository", "LAJH1")
+            batch = controller.create(source, 1, "example/repository", "LAJH1", bulk=False)
             controller.sync(batch)
             github.dispatch.assert_called_once()
             github.discover.return_value = {"id": 123}

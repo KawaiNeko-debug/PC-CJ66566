@@ -20,10 +20,16 @@ on:
       simulation:
         required: true
         type: boolean
+      bulk_upload:
+        required: false
+        default: false
+        type: boolean
       attempt:
         required: true
         type: number
     secrets:
+      BATCH_TRANSPORT_KEY:
+        required: false
       BRAND_TOKEN:
         required: false
 permissions:
@@ -73,6 +79,7 @@ jobs:
       ACTIVITY_CODE: ${{ inputs.activity_code }}
       RESULT_PUBLIC_KEY: ${{ inputs.result_public_key }}
       SIMULATION: ${{ inputs.simulation }}
+      BULK_UPLOAD: ${{ inputs.bulk_upload }}
       BRAND_TOKEN: ${{ secrets.BRAND_TOKEN }}
       HEADLESS: 'true'
       COMPONENT_READY_NAVIGATION: 'true'
@@ -93,7 +100,7 @@ jobs:
       - name: 安装加密依赖
         timeout-minutes: 3
         run: python -m pip install cryptography==46.0.3 requests==2.32.4
-      - name: 生成本机传递公钥
+      - name: 准备结果签名与回传
         id: ticket
         run: python -m excel_manager.worker prepare --directory exchange --key-path "$RUNNER_TEMP/ephemeral-key.json"
       - uses: actions/upload-artifact@v4
@@ -108,12 +115,25 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           if [ "$SIMULATION" != "true" ]; then python -m playwright install --with-deps chromium; fi
+      - name: 下载本槽位前轮签名公钥
+        if: inputs.bulk_upload && inputs.attempt > 1
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ticket-${{ matrix.slot }}-*
+          path: previous
+      - name: 下载本槽位前轮结果
+        if: inputs.bulk_upload && inputs.attempt > 1
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-${{ matrix.slot }}-*
+          path: previous
       - name: 临时解密并执行账号
         id: execute
         if: always() && steps.ticket.outcome == 'success'
-        timeout-minutes: 9
+        timeout-minutes: ${{ inputs.bulk_upload && 7 || 9 }}
         env:
           GH_TOKEN: ${{ github.token }}
+          BATCH_TRANSPORT_KEY: ${{ secrets.BATCH_TRANSPORT_KEY }}
           DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
         run: python -m excel_manager.worker execute --directory exchange --key-path "$RUNNER_TEMP/ephemeral-key.json"
       - name: 缺失状态兜底

@@ -71,12 +71,21 @@ class GitHub:
             "prerelease": True, "make_latest": "false",
         })["id"]
 
-    def dispatch(self, batch, offset, count, branch, public_key, activity, simulation):
+    def dispatch(self, batch, offset, count, branch, public_key, activity, simulation, bulk=False):
         self.api(f"repos/{self.repository}/actions/workflows/excel-lottery.yml/dispatches", "POST", {
             # The temporary tag pins the exact preflight commit even after main advances.
             "ref": "transport-" + batch, "inputs": {"batch_id": batch, "slot_start": str(offset), "account_count": str(count),
-                "result_public_key": public_key, "activity_code": activity, "simulation": str(simulation).lower()},
+                "result_public_key": public_key, "activity_code": activity, "simulation": str(simulation).lower(),
+                "bulk_upload": str(bulk).lower()},
         })
+
+    def set_batch_key(self, batch, key):
+        from .bulk import secret_name
+        self.command(["secret", "set", secret_name(batch), "--repo", self.repository], data=key.encode("ascii"))
+
+    def delete_batch_key(self, batch):
+        from .bulk import secret_name
+        self.command(["secret", "delete", secret_name(batch), "--repo", self.repository])
 
     def discover(self, batch, offset, sha):
         runs = self.api(f"repos/{self.repository}/actions/workflows/excel-lottery.yml/runs?per_page=100")["workflow_runs"]

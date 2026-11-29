@@ -39,7 +39,7 @@ def prepare(directory, key_path):
     atomic(Path(directory) / "ticket.json", ticket)
 
 
-def github_input(context, deadline, max_bytes=1_000_000):
+def github_input(context, deadline, max_bytes=1_000_000, asset_name=None):
     repository = os.environ["GITHUB_REPOSITORY"]
     tag = "transport-" + context["batch"]
     headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
@@ -48,7 +48,7 @@ def github_input(context, deadline, max_bytes=1_000_000):
         try:
             response = requests.get(f"https://api.github.com/repos/{repository}/releases/tags/{tag}", headers=headers, timeout=20)
             if response.status_code == 200:
-                name = f"in-{context['run']}-{context['slot']}-{context['attempt']}.json"
+                name = asset_name or f"in-{context['run']}-{context['slot']}-{context['attempt']}.json"
                 asset = next((a for a in response.json().get("assets", []) if a["name"] == name), None)
                 if asset:
                     if asset["size"] > max_bytes:
@@ -72,7 +72,7 @@ def child_execute(connection, payload, simulation):
     with open(os.devnull, "w") as sink:
         os.dup2(sink.fileno(), 1)
         os.dup2(sink.fileno(), 2)
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "LOTTERY_CHECKPOINT_PATH", "ACCOUNT_USERNAME", "ACCOUNT_PASSWORD"):
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "BATCH_TRANSPORT_KEY", "LOTTERY_CHECKPOINT_PATH", "ACCOUNT_USERNAME", "ACCOUNT_PASSWORD"):
             os.environ.pop(name, None)
         os.environ.update(LOTTERY_MODE="campaign", TOKEN_CHECK_ONLY="false", HEADLESS="true", GROUP_NAME="excel")
         import lottery
@@ -179,7 +179,7 @@ class Progress:
 
 
 def persist(directory, context, recipient, signing, result):
-    result = dict(result, attempt_number=context["attempt"])
+    result = dict(result, account_index=context["slot"], attempt_number=context["attempt"])
     atomic(Path(directory) / "result.enc.json", signed(seal(recipient, result, context), signing))
     # Deliberately limited public metadata: no credentials, prize names, or error strings.
     atomic(Path(directory) / "status.json", {
@@ -203,14 +203,25 @@ def execute(directory, key_path, simulation=False, seconds=300):
                "stage": "等待本机超时", "detail": "本机未传递数据", "draw_count": 0, "prizes": []}
     persist(directory, context, recipient, signer, default)
     wait_seconds = min(600, max(30, int(os.environ.get("CREDENTIAL_WAIT_SECONDS", "180"))))
-    runner_log(context, f"等待本机传递账号，最长 {wait_seconds} 秒；账号执行另限时 300 秒")
+    bulk = os.environ.get("BULK_UPLOAD") == "true"
+    runner_log(context, "从已上传账号包读取本槽位，无需本机在线" if bulk else f"等待本机传递账号，最长 {wait_seconds} 秒；账号执行另限时 300 秒")
     try:
-        if os.environ.get("DEPENDENCIES_OUTCOME") != "success":
+        if not bulk and os.environ.get("DEPENDENCIES_OUTCOME") != "success":
             default.update(stage="安装依赖失败或超时", detail="安装依赖失败或超时，未接收账号")
             persist(directory, context, recipient, signer, default)
             runner_log(context, "安装依赖失败或超时，直接结束本轮，不再等待账号")
             return
-        payload = unseal(decryptor, github_input(context, time.monotonic() + wait_seconds), context)
+        if bulk:
+            from .bulk import receive
+            transport_key = os.environ.pop("BATCH_TRANSPORT_KEY", "")
+            try:
+                payload = receive(context, transport_key)
+            except Exception:
+                default.update(retryable=False, uncertain=context["attempt"] > 1,
+                               stage="账号包或前轮结果无法验证", detail="账号包或前轮结果无法验证，禁止盲目重抽")
+                raise
+        else:
+            payload = unseal(decryptor, github_input(context, time.monotonic() + wait_seconds), context)
         if payload.get("slot") != context["slot"] or payload.get("activity") != os.environ["ACTIVITY_CODE"]:
             raise ValueError("数据绑定错误")
         if not isinstance(payload.get("customer"), str) or not isinstance(payload.get("password"), str):
