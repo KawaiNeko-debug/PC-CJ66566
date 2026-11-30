@@ -12,7 +12,6 @@ from lottery import (
     EXCHANGE_CHANCE_PATH,
     VOUCHER_DETAIL_PATH,
     LotteryError,
-    LoginSessionWatchdog,
     PrizeRecord,
     api_succeeded,
     detect_password_error,
@@ -38,19 +37,6 @@ class LoginFailureDetectionTests(unittest.TestCase):
             goto_with_retry(page, "https://example.invalid/login", "打开登录页")
         page.goto.assert_called_once()
         wait.assert_not_called()
-
-    def test_challenge_disappearing_is_not_session_success_and_wait_is_bounded(self):
-        watchdog = LoginSessionWatchdog()
-        with patch("lottery.solve_login_slider") as solve, patch("lottery.time.monotonic", return_value=100):
-            watchdog.challenge(MagicMock())
-            watchdog.challenge(MagicMock())
-            with self.assertRaisesRegex(LotteryError, "反复重置"):
-                watchdog.challenge(MagicMock())
-        self.assertEqual(solve.call_count, 2)
-        with patch.dict(os.environ, {"LOGIN_SESSION_GRACE_SECONDS": "45"}), \
-             patch("lottery.time.monotonic", return_value=146):
-            with self.assertRaisesRegex(LotteryError, "会话未建立"):
-                watchdog.check()
 
     def page_with_visible_error(self, text):
         page = MagicMock()

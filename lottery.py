@@ -777,27 +777,35 @@ def solve_login_slider(page: Page) -> None:
 
 
 class LoginSessionWatchdog:
-    """A disappearing captcha is not an authenticated session. Bound the restart loop."""
+    """Wait for each session result before allowing one bounded challenge retry."""
 
     def __init__(self):
         self.rounds = 0
         self.pending_since = None
+        self.grace = max(10, env_float("LOGIN_SESSION_GRACE_SECONDS", 45))
+        self.limit = min(2, max(1, env_int("LOGIN_CHALLENGE_ROUNDS", 2)))
 
-    def check(self):
-        grace = max(10, env_float("LOGIN_SESSION_GRACE_SECONDS", 45))
-        if self.pending_since is not None and time.monotonic() - self.pending_since >= grace:
-            raise LotteryError("登录挑战已结束但服务端会话未建立，转交新 Runner")
+    def check(self, challenge_visible=False):
+        if self.pending_since is None or time.monotonic() - self.pending_since < self.grace:
+            return
+        if challenge_visible:
+            if self.rounds < self.limit:
+                return
+            raise LotteryError("登录挑战反复重置，最终等待后仍未建立会话，转交新 Runner")
+        raise LotteryError("登录挑战已结束但服务端会话未建立，转交新 Runner")
 
     def challenge(self, page):
-        limit = min(2, max(1, env_int("LOGIN_CHALLENGE_ROUNDS", 2)))
-        if self.rounds >= limit:
-            raise LotteryError("登录挑战反复重置，已达到本机两轮上限，转交新 Runner")
+        self.check(challenge_visible=True)
+        if self.pending_since is not None and time.monotonic() - self.pending_since < self.grace:
+            return False
         self.rounds += 1
-        log(f"登录挑战第 {self.rounds}/{limit} 轮，等待服务端确认")
+        log(f"登录挑战第 {self.rounds}/{self.limit} 轮，等待服务端确认")
         solve_login_slider(page)
-        # The second challenge does not reset the session wait budget.
-        if self.pending_since is None:
-            self.pending_since = time.monotonic()
+        # Transient visibility must not consume another round or bypass the final wait.
+        # The outer login deadline and account process deadline still bound both waits.
+        self.pending_since = time.monotonic()
+        log(f"等待本轮登录会话确认，最多 {self.grace:.0f}s，期间继续检查登录结果")
+        return True
 
 
 def current_login_cookies(context: BrowserContext) -> dict[str, str]:
@@ -898,16 +906,14 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
             return cookies
         if detect_password_error(page):
             raise LotteryError("账号或密码错误")
-        watchdog.check()
-
         slider = page.locator("#aliyunCaptcha-sliding-slider")
         try:
             slider_visible = slider.is_visible(timeout=700)
         except Exception:
             slider_visible = False
-        if slider_visible:
+        watchdog.check(challenge_visible=slider_visible)
+        if slider_visible and watchdog.challenge(page):
             slider_attempts += 1
-            watchdog.challenge(page)
             next_log = time.time() + 15
             continue
 
@@ -998,10 +1004,6 @@ def login_mobile(page: Page, account: str, password: str) -> str:
         while time.time() < deadline:
             if detect_password_error(page):
                 raise LotteryError("账号或密码错误")
-            if _slider_is_visible(page.locator("#aliyunCaptcha-sliding-slider")):
-                watchdog.check()
-                watchdog.challenge(page)
-                continue
             on_mobile = urlsplit(page.url).hostname == urlsplit(mobile_origin).hostname
             if on_mobile:
                 if not token_holder["value"]:
@@ -1018,7 +1020,11 @@ def login_mobile(page: Page, account: str, password: str) -> str:
                         raise LotteryError("移动端登录返回的客编不一致")
                     log("移动端直接登录成功，已取得移动 API token")
                     return token_holder["value"]
-            watchdog.check()
+            slider_visible = _slider_is_visible(page.locator("#aliyunCaptcha-sliding-slider"))
+            watchdog.check(challenge_visible=slider_visible)
+            if slider_visible and watchdog.challenge(page):
+                next_log = time.time() + 15
+                continue
             if time.time() >= next_log:
                 log(f"等待移动端登录完成，最多再等待 {max(0, int(deadline - time.time()))}s")
                 next_log = time.time() + 15

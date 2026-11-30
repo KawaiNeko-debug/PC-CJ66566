@@ -14,8 +14,21 @@ PROGRESS_PREFIXES = (
 
 def failure_reason(message):
     text = str(message).lower()
+    if "登录挑战反复重置" in text or "登录挑战重复出现" in text:
+        return "登录挑战重复出现，最终等待后仍未建立会话，需新 Runner"
     if "登录挑战" in text or "会话未建立" in text:
-        return "登录挑战后会话未建立（非密码错误），需新 Runner"
+        return "登录挑战后等待会话超时，需新 Runner"
+    for markers, reason in (
+        (("最终抽奖次数校验失败",), "最终抽奖次数校验失败"),
+        (("获取兑换状态失败", "获取金豆兑换状态失败"), "获取金豆兑换状态失败"),
+        (("获取抽奖次数失败",), "获取抽奖次数失败"),
+        (("活动接口未返回 json", "活动接口未返回有效 json"), "活动接口未返回有效 JSON"),
+    ):
+        if any(marker in text for marker in markers):
+            return reason
+    if "活动接口 http 失败" in text or "活动接口 http 请求失败" in text:
+        status = re.search(r"\bhttp (\d{3}|0)\b", text)
+        return "活动接口 HTTP 请求失败" + (f"（HTTP {status.group(1)}）" if status else "")
     if re.search(r"(?:账号|用户名).{0,8}(?:或密码)?(?:不正确|错误|不存在)|密码(?:不正确|错误)", text):
         return "登录页明确拒绝了账号或密码"
     for words, reason in (
