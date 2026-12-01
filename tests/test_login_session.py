@@ -20,7 +20,6 @@ class LoginSessionRegressionTests(unittest.TestCase):
         self.page.wait_for_timeout.side_effect = lambda ms: self.advance(ms / 1000)
         stack = self.enterContext(ExitStack())
         stack.enter_context(patch.dict(os.environ, {
-            "LOGIN_SESSION_GRACE_SECONDS": "45", "LOGIN_CHALLENGE_ROUNDS": "2",
             "LOGIN_TIMEOUT_SECONDS": "120", "LOGIN_POLL_INTERVAL_SECONDS": "1",
         }))
         stack.enter_context(patch("lottery.time.time", side_effect=lambda: self.clock))
@@ -50,47 +49,30 @@ class LoginSessionRegressionTests(unittest.TestCase):
         with patch("lottery.current_login_cookies", side_effect=cookies):
             return lottery.login_passport(self.page, MagicMock(), "DEMO001A", "fiction.pass.")
 
-    def test_visible_challenge_does_not_interrupt_delayed_passport_session(self):
+    def test_reappearing_challenge_is_retried_until_delayed_session_arrives(self):
         result = self.passport(18)
         self.assertEqual(result["tgc"], "fictional-ticket")
-        self.assertEqual(self.solves, [0])
-        self.assertEqual(self.clock - self.started, 18)
+        self.assertEqual(self.solves, [0, 4, 8, 12, 16])
+        self.assertEqual(self.clock - self.started, 20)
 
-    def test_second_challenge_only_runs_after_first_session_grace(self):
-        result = self.passport(60)
-        self.assertIn(lottery.PROD_CAS_COOKIE, result)
-        self.assertEqual(self.solves, [0, 49])
-        self.assertEqual(self.clock - self.started, 60)
-
-    def test_repeated_challenge_gets_full_grace_after_final_attempt(self):
-        with self.assertRaisesRegex(lottery.LotteryError, "反复重置"):
+    def test_repeated_challenge_uses_full_login_window(self):
+        with self.assertRaisesRegex(lottery.LotteryError, "登录完成超时"):
             self.passport(float("inf"))
-        self.assertEqual(self.solves, [0, 49])
-        self.assertEqual(self.clock - self.started, 98)
+        self.assertEqual(len(self.solves), 30)
+        self.assertEqual(self.clock - self.started, 120)
 
-    def test_session_arriving_at_final_grace_boundary_is_accepted(self):
-        self.assertIn("tgc", self.passport(98))
-        self.assertEqual(self.solves, [0, 49])
-
-    def test_hidden_challenge_without_session_times_out_without_more_drags(self):
+    def test_hidden_challenge_without_session_uses_full_login_window(self):
         self.page.locator.return_value.is_visible.side_effect = lambda **kw: not self.solves
-        with self.assertRaisesRegex(lottery.LotteryError, "会话未建立"):
+        with self.assertRaisesRegex(lottery.LotteryError, "登录完成超时"):
             self.passport(float("inf"))
         self.assertEqual(self.solves, [0])
-        self.assertEqual(self.clock - self.started, 49)
+        self.assertEqual(self.clock - self.started, 120)
 
-    def test_one_round_configuration_still_waits_for_session(self):
-        with patch.dict(os.environ, {"LOGIN_CHALLENGE_ROUNDS": "1"}):
-            with self.assertRaisesRegex(lottery.LotteryError, "反复重置"):
-                self.passport(float("inf"))
-        self.assertEqual(self.solves, [0])
-        self.assertEqual(self.clock - self.started, 49)
-
-    def test_session_grace_does_not_extend_overall_login_deadline(self):
-        with patch.dict(os.environ, {"LOGIN_TIMEOUT_SECONDS": "60", "LOGIN_SESSION_GRACE_SECONDS": "100"}):
+    def test_overall_login_deadline_still_bounds_retries(self):
+        with patch.dict(os.environ, {"LOGIN_TIMEOUT_SECONDS": "60"}):
             with self.assertRaisesRegex(lottery.LotteryError, "登录完成超时"):
                 self.passport(float("inf"))
-        self.assertEqual(self.solves, [0])
+        self.assertEqual(len(self.solves), 15)
         self.assertEqual(self.clock - self.started, 60)
 
     def test_mobile_token_is_checked_even_when_challenge_still_appears_visible(self):
@@ -101,8 +83,8 @@ class LoginSessionRegressionTests(unittest.TestCase):
              patch("lottery._slider_is_visible", return_value=True):
             token = lottery.login_mobile(self.page, "DEMO001A", "fiction.pass.")
         self.assertEqual(token, "fictional-mobile-token")
-        self.assertEqual(self.solves, [0])
-        self.assertEqual(self.clock - self.started, 18)
+        self.assertEqual(self.solves, [0, 4, 8, 12, 16])
+        self.assertEqual(self.clock - self.started, 20)
         self.assertEqual(self.page.remove_listener.call_count, 2)
 
 

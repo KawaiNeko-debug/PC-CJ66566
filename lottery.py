@@ -776,38 +776,6 @@ def solve_login_slider(page: Page) -> None:
     raise LotteryError("滑块验证未通过")
 
 
-class LoginSessionWatchdog:
-    """Wait for each session result before allowing one bounded challenge retry."""
-
-    def __init__(self):
-        self.rounds = 0
-        self.pending_since = None
-        self.grace = max(10, env_float("LOGIN_SESSION_GRACE_SECONDS", 45))
-        self.limit = min(2, max(1, env_int("LOGIN_CHALLENGE_ROUNDS", 2)))
-
-    def check(self, challenge_visible=False):
-        if self.pending_since is None or time.monotonic() - self.pending_since < self.grace:
-            return
-        if challenge_visible:
-            if self.rounds < self.limit:
-                return
-            raise LotteryError("登录挑战反复重置，最终等待后仍未建立会话，转交新 Runner")
-        raise LotteryError("登录挑战已结束但服务端会话未建立，转交新 Runner")
-
-    def challenge(self, page):
-        self.check(challenge_visible=True)
-        if self.pending_since is not None and time.monotonic() - self.pending_since < self.grace:
-            return False
-        self.rounds += 1
-        log(f"登录挑战第 {self.rounds}/{self.limit} 轮，等待服务端确认")
-        solve_login_slider(page)
-        # Transient visibility must not consume another round or bypass the final wait.
-        # The outer login deadline and account process deadline still bound both waits.
-        self.pending_since = time.monotonic()
-        log(f"等待本轮登录会话确认，最多 {self.grace:.0f}s，期间继续检查登录结果")
-        return True
-
-
 def current_login_cookies(context: BrowserContext) -> dict[str, str]:
     return {item["name"]: item["value"] for item in context.cookies() if item.get("value")}
 
@@ -898,7 +866,6 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
     slider_attempts = 0
     next_log = time.time() + 15
     poll_interval = max(0.5, env_float("LOGIN_POLL_INTERVAL_SECONDS", 1.0))
-    watchdog = LoginSessionWatchdog()
     while time.time() < deadline:
         cookies = current_login_cookies(context)
         if cookies.get("tgc") and cookies.get(PROD_CAS_COOKIE):
@@ -911,9 +878,10 @@ def login_passport(page: Page, context: BrowserContext, account: str, password: 
             slider_visible = slider.is_visible(timeout=700)
         except Exception:
             slider_visible = False
-        watchdog.check(challenge_visible=slider_visible)
-        if slider_visible and watchdog.challenge(page):
+        if slider_visible:
             slider_attempts += 1
+            log(f"登录滑块第 {slider_attempts} 轮，重新出现时立即继续验证")
+            solve_login_slider(page)
             next_log = time.time() + 15
             continue
 
@@ -1000,7 +968,7 @@ def login_mobile(page: Page, account: str, password: str) -> str:
         timeout = max(60, env_int("LOGIN_TIMEOUT_SECONDS", 240 if env_bool("GITHUB_ACTIONS") else 180))
         deadline = time.time() + timeout
         next_log = time.time() + 15
-        watchdog = LoginSessionWatchdog()
+        slider_attempts = 0
         while time.time() < deadline:
             if detect_password_error(page):
                 raise LotteryError("账号或密码错误")
@@ -1021,15 +989,19 @@ def login_mobile(page: Page, account: str, password: str) -> str:
                     log("移动端直接登录成功，已取得移动 API token")
                     return token_holder["value"]
             slider_visible = _slider_is_visible(page.locator("#aliyunCaptcha-sliding-slider"))
-            watchdog.check(challenge_visible=slider_visible)
-            if slider_visible and watchdog.challenge(page):
+            if slider_visible:
+                slider_attempts += 1
+                log(f"移动端登录滑块第 {slider_attempts} 轮，重新出现时立即继续验证")
+                solve_login_slider(page)
                 next_log = time.time() + 15
                 continue
             if time.time() >= next_log:
                 log(f"等待移动端登录完成，最多再等待 {max(0, int(deadline - time.time()))}s")
                 next_log = time.time() + 15
             page.wait_for_timeout(1_000)
-        raise LotteryError(f"移动端登录超时（{timeout}s），未取得移动 API token")
+        raise LotteryError(
+            f"移动端登录超时（{timeout}s，滑块处理 {slider_attempts} 轮），未取得移动 API token"
+        )
     finally:
         page.remove_listener("request", capture_request)
         page.remove_listener("response", capture_response)
